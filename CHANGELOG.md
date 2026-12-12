@@ -126,6 +126,9 @@
   to put slower sources onto the fast grid.
 
 ### Changed
+- The agent's prompt asks for several tool calls per turn, and says that they run
+  in order. It used to ask for one at a time, against what the loop is built for.
+  How far a model follows this varies: `gpt-oss-120b` still sends one.
 - **New default agent models.** Groq no longer serves `llama-3.3-70b-versatile`,
   so `--provider groq` failed; it now uses `openai/gpt-oss-120b`. OpenRouter's
   default is the free `nvidia/nemotron-3-ultra-550b-a55b:free` instead of a paid

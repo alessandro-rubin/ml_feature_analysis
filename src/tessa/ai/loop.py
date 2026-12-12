@@ -12,6 +12,8 @@ Invariants worth naming, because they are the ones a hand-rolled loop gets wrong
   across messages teaches the model to stop making parallel calls. The old
   prompt instructed "Call tools ONE AT A TIME" — throwing away parallelism to
   avoid a bug rather than fixing it.
+* **Calls from one turn run in the order given.** The system prompt tells the model
+  to rely on it and send whole chains (build, materialize, characterize) at once.
 * **Arguments are always parsed as JSON**, never string-matched. Models differ in
   how they escape strings inside tool arguments.
 """

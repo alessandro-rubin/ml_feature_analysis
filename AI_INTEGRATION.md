@@ -320,6 +320,9 @@ OpenAI path, and duplicated the loop — and the copies drifted apart.
   on a call it cannot get right.
 - All tool results from one assistant turn are returned together; splitting them
   teaches a model to stop making parallel calls.
+- Calls from one turn run in the order given, and the prompt asks the model to
+  send whole chains at once. Turns are what costs: each resends the conversation,
+  and free tiers count requests.
 - Arguments are always parsed as JSON, never string-matched.
 - Payloads are truncated to 20 KB before entering context.
 
