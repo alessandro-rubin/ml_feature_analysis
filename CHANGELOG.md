@@ -67,6 +67,10 @@
   covers bars when every composite score is high.
 
 ### Added
+- **Langfuse tracing of agent runs: `tessa-agent --trace`** (new `observability`
+  extra). Records each model call with its prompt, reasoning, tokens and cost, and
+  each tool call with its arguments, result and errors. Off by default, even with
+  credentials set; `TESSA_TRACE=1` turns it on for the MCP server and notebooks.
 - **Real example data: `tessa.examples.fetch_wind_farm_a`.** Downloads Wind
   Farm A of the CARE to Compare wind-turbine benchmark (5 turbines, 10-minute
   SCADA data, 22 labelled fault run-ups and normal periods; CC BY-SA 4.0) from

@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 import polars as pl
 
-from tessa.ai import render
+from tessa.ai import render, tracing
 from tessa.ai.catalog import (
     UnknownAnalysis,
     analysis_entry,
@@ -87,8 +87,7 @@ class ToolError(Exception):
 def tool(fn: Callable[..., dict]) -> Callable[..., dict]:
     """Wrap a tool so it always returns a payload, never an exception."""
 
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> dict:
+    def guarded(*args: Any, **kwargs: Any) -> dict:
         try:
             return fn(*args, **kwargs)
         except ToolError as exc:
@@ -109,6 +108,16 @@ def tool(fn: Callable[..., dict]) -> Callable[..., dict]:
             return ToolError("InvalidArgument", str(exc)).payload()
         except Exception as exc:  # last resort — never leak a traceback
             return ToolError(type(exc).__name__, str(exc)).payload()
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict:
+        # Traced here rather than in call_tool, so MCP clients and notebooks,
+        # which call the functions directly, are covered too.
+        arguments = {"args": args, **kwargs} if args else kwargs
+        with tracing.observe(fn.__name__, as_type="tool", input=arguments) as obs:
+            payload = guarded(*args, **kwargs)
+            obs.update(output=payload, **tracing.failure_fields(payload))
+        return payload
 
     return wrapper
 
@@ -1297,13 +1306,17 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict:
     """Dispatch by name, validating the arguments against the signature."""
     fn = TOOLS_BY_NAME.get(name)
     if fn is None:
-        return ToolError(
+        rejected = ToolError(
             "UnknownTool", f"No tool named {name!r}.", f"Available tools: {sorted(TOOLS_BY_NAME)}."
         ).payload()
+        tracing.record_failure(name, arguments, rejected)
+        return rejected
     try:
         inspect.signature(fn).bind(**arguments)
     except TypeError as exc:
-        return ToolError(
+        rejected = ToolError(
             "InvalidArgument", f"{name}: {exc}", f"Signature: {name}{inspect.signature(fn)}"
         ).payload()
+        tracing.record_failure(name, arguments, rejected)
+        return rejected
     return fn(**arguments)

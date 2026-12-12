@@ -298,6 +298,7 @@ OpenAI path, and duplicated the loop — and the copies drifted apart.
 | `backend_openai.py` | Groq / OpenRouter / OpenAI / local |
 | `backend_anthropic.py` | Claude (`claude-opus-5`) |
 | `cli.py` | `tessa-agent`, including `--offline` |
+| `tracing.py` | Optional Langfuse tracing (`--trace`) |
 | `mcp_server.py` | `tessa-mcp` |
 | `demo_data.py` | Synthetic data where aggregates are provably blind |
 
@@ -311,6 +312,29 @@ OpenAI path, and duplicated the loop — and the copies drifted apart.
   teaches a model to stop making parallel calls.
 - Arguments are always parsed as JSON, never string-matched.
 - Payloads are truncated to 20 KB before entering context.
+
+---
+
+## Tracing a run
+
+`--trace` sends a run to [Langfuse](https://langfuse.com): every model call with
+its prompt, reasoning, tokens and cost, and every tool call with its arguments,
+result and errors.
+
+```bash
+uv sync --all-extras                # or add: --extra observability
+# .env: LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASE_URL
+uv run --env-file .env tessa-agent --data-root ./demo_data --make-demo \
+  --goal "What separates calm from jittery events?" --trace
+```
+
+Tracing is off unless asked for, even when the credentials are set, because a
+trace holds full prompts, tool results and file paths. **Do not trace
+confidential data to a server you do not control.** For the MCP server or a
+notebook, where there is no flag, set `TESSA_TRACE=1` instead.
+
+Tool calls are recorded in the `@tool` wrapper rather than in the agent loop, so
+every driver is covered. A run that dies on an API error keeps the steps before it.
 
 ---
 

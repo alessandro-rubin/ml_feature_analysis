@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from tessa.ai import tools as tool_module
+from tessa.ai import tracing
 from tessa.ai.render import BYTE_CAP
 
 __all__ = ["ToolCall", "BackendTurn", "Backend", "AgentResult", "run_loop"]
@@ -108,21 +109,35 @@ def _truncate(payload: str, cap: int = BYTE_CAP) -> str:
 def _execute(call: ToolCall) -> tuple[str, bool]:
     """Run one tool call, returning its serialized result and whether it failed."""
     if call.parse_error:
-        return (
-            json.dumps(
-                {
-                    "error": {
-                        "type": "MalformedArguments",
-                        "message": call.parse_error,
-                        "hint": "Send the arguments as a JSON object.",
-                    }
-                }
-            ),
-            True,
-        )
+        rejected = {
+            "error": {
+                "type": "MalformedArguments",
+                "message": call.parse_error,
+                "hint": "Send the arguments as a JSON object.",
+            }
+        }
+        tracing.record_failure(call.name, call.raw_arguments, rejected)
+        return json.dumps(rejected), True
     result = tool_module.call_tool(call.name, call.arguments)
     failed = isinstance(result, dict) and "error" in result
     return _truncate(json.dumps(result, default=str)), failed
+
+
+def _complete(backend: Backend, system: str, messages: list[dict], schemas: list) -> BackendTurn:
+    """One model call, recorded as a generation when tracing is on."""
+    with tracing.observe(
+        "decide-next-step",
+        as_type="generation",
+        model=backend.model,
+        input={"messages": [{"role": "system", "content": system}, *messages], "tools": schemas},
+    ) as obs:
+        turn = backend.complete(system, messages, schemas)
+        obs.update(
+            output=tracing.assistant_message(turn),
+            metadata={"stop_reason": turn.stop_reason},
+            **tracing.usage_fields(turn),
+        )
+    return turn
 
 
 def run_loop(
@@ -172,7 +187,7 @@ def run_loop(
             final_text = _wrap_up(backend, system, messages, emit) or final_text
             break
 
-        turn = backend.complete(system, messages, schemas)
+        turn = _complete(backend, system, messages, schemas)
         turns += 1
         for key, value in (turn.usage or {}).items():
             if isinstance(value, (int, float)):
@@ -240,7 +255,7 @@ def _wrap_up(backend: Backend, system: str, messages: list[dict], emit) -> str:
         }
     ]
     try:
-        turn = backend.complete(system, closing, [])
+        turn = _complete(backend, system, closing, [])
     except Exception as exc:  # a failed wrap-up must not mask the real result
         emit("error", {"message": f"wrap-up turn failed: {exc}"})
         return ""
