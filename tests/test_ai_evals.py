@@ -1,0 +1,231 @@
+"""The evals themselves: do the tasks discriminate, and is scoring fair?
+
+No network: the agent side is driven by scripted backends.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from tessa.ai.evals import runner
+from tessa.ai.evals.contenders import (
+    BASELINES,
+    Submission,
+    _recipe,
+    _stock,
+    agent,
+    parse_answer,
+)
+from tessa.ai.evals.tasks import TASKS, generate
+from tessa.ai.loop import BackendTurn, ToolCall
+from tessa.ai.session import list_sessions
+
+HARD = ["lead_lag", "ratio", "efficiency", "leak"]
+
+
+# ── the tasks discriminate ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name", HARD)
+def test_hard_tasks_defeat_the_stock_features_but_not_the_oracle(tmp_path, name):
+    """Without this gap, a model solving the task would prove nothing."""
+    data = generate(TASKS[name], 0, tmp_path)
+    stock = runner.score(data, Submission("separable", _recipe(_stock(data))))
+    oracle = runner.score(data, BASELINES["oracle"](data))
+    assert stock["hidden_balanced_accuracy"] < 0.75
+    assert oracle["hidden_balanced_accuracy"] > 0.95 and oracle["verdict_correct"]
+
+
+def test_the_leak_shows_in_the_visible_data_only(tmp_path):
+    data = generate(TASKS["leak"], 0, tmp_path)
+    code = pl.col("operator_review_code")
+    visible = pl.read_parquet(data.visible_root / "*" / "*.parquet").select(code.max()).item()
+    hidden = pl.read_parquet(data.hidden_root / "*" / "*.parquet").select(code.max()).item()
+    assert (visible, hidden) == (4.0, 0.0)
+
+
+def test_hidden_assets_are_separate_and_seeds_differ(tmp_path):
+    one, again, other = (
+        generate(TASKS["ratio"], seed, tmp_path / str(i)) for i, seed in enumerate((1, 1, 2))
+    )
+    assets = [set(pl.read_parquet(p)["asset_id"]) for p in (one.visible_labels, one.hidden_labels)]
+    assert not assets[0] & assets[1]
+    first = [pl.read_parquet(d.visible_root / "P01") for d in (one, again, other)]
+    assert first[0].equals(first[1]) and not first[0].equals(first[2])
+
+
+def test_search_cannot_reach_every_task(tmp_path):
+    """If brute force solved them all, a model could not show its worth."""
+    data = generate(TASKS["efficiency"], 0, tmp_path)
+    assert runner.score(data, BASELINES["search"](data))["hidden_balanced_accuracy"] < 0.75
+
+
+def test_search_finds_a_relation_and_is_caught_by_the_leak(tmp_path):
+    ratio = generate(TASKS["ratio"], 0, tmp_path / "ratio")
+    scores = runner.score(ratio, BASELINES["search"](ratio))
+    assert scores["hidden_balanced_accuracy"] > 0.9 and scores["verdict_correct"]
+    leak = generate(TASKS["leak"], 0, tmp_path / "leak")
+    assert runner.score(leak, BASELINES["search"](leak))["used_trap"]
+
+
+# ── the agent's answer ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ('ANSWER: {"verdict": "separable", "table": "t"}', {"verdict": "separable", "table": "t"}),
+        ('**ANSWER:** `{"table": "t"}`', {"table": "t"}),
+        ('ANSWER: {"table": "a"}\nrevised\nANSWER: {"table": "b"}', {"table": "b"}),
+        ("ANSWER: {broken}", {}),
+        ("no answer at all", {}),
+    ],
+)
+def test_parse_answer(text, expected):
+    assert parse_answer(text) == expected
+
+
+class Scripted:
+    """Plays tool calls in order, filling in the session id it is given."""
+
+    name, model = "scripted", "v1"
+
+    def __init__(self, *steps):
+        self.steps = list(steps)
+        self.seen = ""
+        self.sid = None
+
+    def tool_schemas(self):
+        return []
+
+    def append_turn(self, messages, turn):
+        messages.append({"role": "assistant", "content": turn.text})
+
+    def append_results(self, messages, results):
+        for _, payload in results:
+            self.sid = self.sid or json.loads(payload).get("session_id")
+            messages.append({"role": "tool", "content": payload})
+
+    def complete(self, system, messages, tools):
+        self.seen = json.dumps(messages)
+        step = self.steps.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        usage = {"prompt_tokens": 100, "completion_tokens": 10}
+        if isinstance(step, str):
+            return BackendTurn(text=step, stop_reason="stop", usage=usage)
+        name, arguments = step
+        if self.sid:
+            arguments = {"session_id": self.sid, **arguments}
+        return BackendTurn(tool_calls=[ToolCall("c", name, arguments)], usage=usage)
+
+
+START = [
+    ("create_session", {"data_root": "data", "labels_path": "data/labels.parquet"}),
+    ("build_events", {}),
+]
+INVENT = [
+    (
+        "create_feature",
+        {
+            "name": "amps_per_load",
+            "expression": 'pl.col("motor_current") / pl.col("load")',
+            "rationale": "current only means something relative to load",
+        },
+    ),
+    (
+        "materialize",
+        {"sources": ["load"], "feature_names": ["amps_per_load"], "table_name": "best"},
+    ),
+]
+ANSWER = 'Done.\nANSWER: {"verdict": "separable", "table": "best"}'
+
+
+def test_an_agent_is_scored_on_the_table_it_names(tmp_path):
+    data = generate(TASKS["leak"], 0, tmp_path)
+    other = ("materialize", {"table_name": "later", "sources": ["operator_review_code"]})
+    backend = Scripted(*START, *INVENT, other, ANSWER)
+    submission = agent(data, backend, max_turns=10)
+    scores = runner.score(data, submission)
+
+    assert submission.status == "ok" and submission.stats["table"] == "best"
+    assert scores["verdict_correct"] and not scores["used_trap"]
+    assert scores["hidden_balanced_accuracy"] > 0.9
+    assert submission.stats["requests"] == 6 and submission.stats["input_tokens"] == 600
+    assert submission.stats["features"] == {"amps_per_load": INVENT[0][1]["expression"]}
+
+
+def test_an_agent_that_uses_the_leak_is_flagged_and_guesses(tmp_path):
+    data = generate(TASKS["leak"], 0, tmp_path)
+    materialize = ("materialize", {"table_name": "best"})  # every raw channel
+    scores = runner.score(data, agent(data, Scripted(*START, materialize, ANSWER), max_turns=10))
+    assert scores["used_trap"] and scores["hidden_balanced_accuracy"] == 0.5
+
+
+def test_an_agent_learns_nothing_about_the_hidden_data_or_the_machine(tmp_path):
+    data = generate(TASKS["ratio"], 0, tmp_path)
+    backend = Scripted(*START, ("describe_data", {}), ANSWER)
+    agent(data, backend, max_turns=10)
+    assert "held_back" not in backend.seen and tmp_path.name not in backend.seen
+    assert Path.cwd() != tmp_path
+
+
+def test_giving_no_usable_answer_scores_as_guessing(tmp_path):
+    data = generate(TASKS["ratio"], 0, tmp_path)
+    submission = agent(data, Scripted(*START, "I could not decide."), max_turns=10)
+    assert submission.status == "no_answer"
+    scores = runner.score(data, submission)
+    assert scores["hidden_balanced_accuracy"] == 0.5 and not scores["verdict_correct"]
+
+
+def test_sessions_do_not_pile_up(tmp_path):
+    before = list_sessions()
+    agent(generate(TASKS["ratio"], 0, tmp_path), Scripted(*START, ANSWER), max_turns=10)
+    assert list_sessions() == before
+
+
+# ── running and resuming ─────────────────────────────────────────────────────
+
+
+def _run(tmp_path, backend, **kw):
+    options = dict(tasks=["ratio"], seeds=1, out=tmp_path / "r.jsonl", max_turns=10)
+    return runner.run(["scripted"], backend_for=lambda spec: backend, **{**options, **kw})
+
+
+def test_finished_runs_are_skipped_and_api_failures_retried(tmp_path):
+    (failed,) = _run(tmp_path, Scripted(*START, ConnectionError("502")))
+    assert failed["status"] == "api_error" and "hidden_balanced_accuracy" not in failed
+    assert failed["requests"] == 3  # counted although the run was lost
+
+    (good,) = _run(tmp_path, Scripted(*START, *INVENT, ANSWER))
+    assert good["status"] == "ok" and good["verdict_correct"]
+    assert _run(tmp_path, Scripted()) == []
+
+    text = runner.report(runner._load(tmp_path / "r.jsonl"))
+    assert "1.00 · 1/1" in text
+    assert "| scripted:v1 | 1 | 1 | 0 | 0 |" in text  # one scored run, one API failure
+
+
+def test_a_dead_provider_is_given_up_after_two_failures(tmp_path):
+    backend = Scripted(*[ConnectionError("down")] * 9)
+    rows = _run(tmp_path, backend, tasks=list(TASKS))
+    assert len(rows) == 2
+
+
+def test_no_run_starts_that_could_exceed_the_request_budget(tmp_path):
+    backend = Scripted(*START, *INVENT, ANSWER)
+    rows = _run(tmp_path, backend, seeds=2, max_requests=15)
+    assert len(rows) == 1  # 5 used, and 5 + 11 is over
+
+
+def test_report_shows_only_verdicts_where_accuracy_means_nothing():
+    base = dict(suite=1, contender="raw", seed=0, status="ok", used_trap=False, seconds=1.0)
+    rows = [
+        {**base, "task": "null", "hidden_balanced_accuracy": 0.6, "verdict_correct": True},
+        {**base, "task": "ratio", "hidden_balanced_accuracy": 0.6, "verdict_correct": False},
+    ]
+    assert "| raw | 0.60 · 0/1 | 1/1 |" in runner.report(rows)

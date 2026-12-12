@@ -83,6 +83,11 @@
   covers bars when every composite score is high.
 
 ### Added
+- **`tessa-eval`: does the agent beat pipelines without AI?** Six synthetic tasks
+  with known answers, scored in code on hidden assets; four contenders that need no
+  model (raw aggregates, stock features, a brute-force feature search, the known
+  answer) and any model the agent can run on. Runs resume, so a free daily quota
+  is enough. See "Evals" in `AI_INTEGRATION.md`.
 - **Langfuse tracing of agent runs: `tessa-agent --trace`** (new `observability`
   extra). Records each model call with its prompt, reasoning, tokens and cost, and
   each tool call with its arguments, result and errors. Off by default, even with

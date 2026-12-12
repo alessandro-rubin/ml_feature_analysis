@@ -308,6 +308,7 @@ OpenAI path, and duplicated the loop — and the copies drifted apart.
 | `backend_anthropic.py` | Claude (`claude-opus-5`) |
 | `cli.py` | `tessa-agent`, including `--offline` |
 | `tracing.py` | Optional Langfuse tracing (`--trace`) |
+| `evals/` | `tessa-eval`: tasks with known answers, contenders, scoring |
 | `mcp_server.py` | `tessa-mcp` |
 | `demo_data.py` | Synthetic data where aggregates are provably blind |
 
@@ -344,6 +345,54 @@ notebook, where there is no flag, set `TESSA_TRACE=1` instead.
 
 Tool calls are recorded in the `@tool` wrapper rather than in the agent loop, so
 every driver is covered. A run that dies on an API error keeps the steps before it.
+
+---
+
+## Evals: is the agent worth it?
+
+`tessa-eval` puts the agent and pipelines without AI on the same questions with
+known answers, and scores each on assets it never saw:
+
+```bash
+uv run tessa-eval run raw stock search oracle               # no AI, about 10 minutes
+uv run --env-file .env tessa-eval run openrouter --max-requests 48 --trace
+uv run tessa-eval report
+```
+
+Each task is a generator, so every seed is a fresh dataset.
+
+| Task | What it tests | Solved without AI? |
+|---|---|---|
+| `ordering` | control: the stock features are enough | yes |
+| `lead_lag` | which of two channels moves first | by `search` |
+| `ratio` | a channel that only means something given another | by `search` |
+| `efficiency` | what three channels mean together (a pump's efficiency) | **no** |
+| `leak` | refusing a channel filled in after the fact | **no** |
+| `null` | random labels: the right answer is "not separable" | yes |
+
+| Contender | |
+|---|---|
+| `raw`, `stock` | the plain aggregates, then with the stock features |
+| `search` | brute force over ratios and lagged products of two channels |
+| `oracle` | the known answer, to prove that a task can be solved |
+| `provider[:model]` | the agent, e.g. `openrouter:qwen/qwen3.8-27b` |
+
+A model has to beat `search`, which takes two seconds and costs nothing, so
+**`efficiency` and `leak` are the tasks to watch**.
+
+**Scoring** is done in code, with no model as a judge. A contender names a verdict
+and the table it would use on new data. That table is rebuilt, trained on the
+visible assets and scored on the hidden ones. Delivering nothing usable scores as
+guessing (0.5). Provider errors are counted separately and are not scored.
+
+**Running on a free quota.** Results are appended to `outputs/evals/results.jsonl`,
+finished runs are skipped and failed ones retried, so run the same command again
+the next day. `--max-requests` starts no run that could exceed the number given; a
+run takes up to `--max-turns` + 1 requests (16 by default). After changing the
+prompts or the tools, use another `--out` file, or old results will be mixed in.
+
+Three seeds show large differences only. Read the lowest and highest values, not
+just the mean, before calling one model better than another.
 
 ---
 

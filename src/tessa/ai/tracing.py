@@ -35,6 +35,9 @@ class _Noop:
     def update(self, **_: Any) -> None:
         return None
 
+    def score_trace(self, **_: Any) -> None:
+        return None
+
 
 _NOOP = _Noop()
 
@@ -91,7 +94,14 @@ def failure_fields(payload: Any) -> dict[str, Any]:
 
 
 @contextmanager
-def run_trace(provider: str, model: str, goal: str) -> Iterator[Any]:
+def run_trace(
+    provider: str,
+    model: str,
+    goal: str,
+    name: str = "explore-classes",
+    tags: list[str] | None = None,
+    metadata: dict[str, str] | None = None,
+) -> Iterator[Any]:
     """The root of one agent run. Sends everything buffered when the run ends."""
     if not enabled():
         yield _NOOP
@@ -100,9 +110,11 @@ def run_trace(provider: str, model: str, goal: str) -> Iterator[Any]:
 
     try:
         with propagate_attributes(
-            trace_name="explore-classes", tags=[provider], metadata={"model": model}
+            trace_name=name,
+            tags=[provider, *(tags or [])],
+            metadata={"model": model, **(metadata or {})},
         ):
-            with observe("explore-classes", as_type="agent", input=goal) as root:
+            with observe(name, as_type="agent", input=goal) as root:
                 yield root
     finally:
         _client.flush()
