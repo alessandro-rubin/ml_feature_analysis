@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from tessa.ai.backend_openai import DEFAULT_MAX_TOKENS, LOCAL_TIMEOUT, PROVIDERS, Provider
-from tessa.ai.loop import estimate_tokens
+from tessa.ai.loop import prompt_tokens
 
 __all__ = [
     "RECOMMENDED_CONTEXT",
@@ -116,7 +116,7 @@ def static_prompt_tokens() -> int:
     from tessa.ai.prompts import system_prompt
     from tessa.ai.schemas import to_openai_tools
 
-    return estimate_tokens(system_prompt() + json.dumps(to_openai_tools()))
+    return prompt_tokens(system_prompt() + json.dumps(to_openai_tools()))
 
 
 def _request(url: str, *, body: dict | None = None, headers: dict[str, str], timeout: float) -> Any:

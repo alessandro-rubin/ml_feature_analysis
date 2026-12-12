@@ -298,14 +298,15 @@ def _payloads(messages):
 
 
 def test_old_results_are_elided_to_stay_inside_the_window(big_results):
-    from tessa.ai.loop import CHARS_PER_TOKEN, ELIDED
+    from tessa.ai.loop import CHARS_PER_TOKEN, ELIDED, prompt_tokens
 
     turns = [BackendTurn(tool_calls=[_call(cid=f"c{i}")], stop_reason="tool_use") for i in range(8)]
     backend = SlottedStub([*turns, BackendTurn(text="done")])
     system = "sys"
-    static = len(system) + len(json.dumps(backend.tool_schemas()))
     # Room for about four results.
-    context = int((static + 4 * 3_100) / CHARS_PER_TOKEN)
+    room = 4 * 3_100
+    fixed = prompt_tokens(system + json.dumps(backend.tool_schemas()))
+    context = fixed + int(room / CHARS_PER_TOKEN)
 
     events = []
     result = run_loop(
@@ -319,7 +320,7 @@ def test_old_results_are_elided_to_stay_inside_the_window(big_results):
     assert len(payloads) == 8
     assert payloads[0] == ELIDED, "the oldest result goes first"
     assert payloads[-1] != ELIDED, "the result the model has not read yet stays"
-    assert len(json.dumps(last_request, default=str)) <= int(context * CHARS_PER_TOKEN) - static
+    assert len(json.dumps(last_request, default=str)) <= room
 
 
 def test_nothing_is_elided_without_a_context_window(big_results):
@@ -388,7 +389,7 @@ class ThinkingStub(SlottedStub):
 def test_old_reasoning_is_dropped_before_any_tool_result(monkeypatch):
     """Reasoning led to calls whose results are still there; it is the cheaper loss."""
     from tessa.ai import loop
-    from tessa.ai.loop import CHARS_PER_TOKEN, ELIDED
+    from tessa.ai.loop import CHARS_PER_TOKEN, ELIDED, prompt_tokens
 
     monkeypatch.setattr(loop.tool_module, "call_tool", lambda name, args: {"blob": "x" * 1_000})
     turns = [
@@ -396,9 +397,9 @@ def test_old_reasoning_is_dropped_before_any_tool_result(monkeypatch):
         for i in range(4)
     ]
     backend = ThinkingStub([*turns, BackendTurn(text="done")])
-    static = len("sys") + len(json.dumps(backend.tool_schemas()))
     # Room for three turns with their reasoning, not four.
-    context = int((static + 12_000) / CHARS_PER_TOKEN)
+    fixed = prompt_tokens("sys" + json.dumps(backend.tool_schemas()))
+    context = fixed + int(12_000 / CHARS_PER_TOKEN)
 
     events = []
     run_loop(

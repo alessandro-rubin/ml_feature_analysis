@@ -42,7 +42,7 @@ __all__ = [
     "Backend",
     "AgentResult",
     "ELIDED",
-    "estimate_tokens",
+    "prompt_tokens",
     "run_loop",
 ]
 
@@ -52,6 +52,9 @@ MAX_CONSECUTIVE_FAILURES = 5
 # Characters per token for budgeting without a tokenizer. Real tokenizers give
 # 3-4 on this JSON-heavy traffic; the low end keeps estimates on the safe side.
 CHARS_PER_TOKEN = 3.0
+# The system prompt and tool definitions are mostly English: 3.9 to 4.2 measured with
+# the tokenizers of Qwen 3, gpt-oss and Gemma 3.
+PROMPT_CHARS_PER_TOKEN = 3.8
 # Compaction elides results until the conversation is back under this fraction
 # of its budget, so that it runs rarely: each run changes the prompt prefix a
 # local server would otherwise reuse from its cache.
@@ -130,9 +133,9 @@ class AgentResult:
     error: str = ""
 
 
-def estimate_tokens(text: str) -> int:
-    """A deliberately pessimistic token count, for budgeting without a tokenizer."""
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
+def prompt_tokens(fixed: str) -> int:
+    """Estimated tokens of the fixed part of a request, for budgeting without a tokenizer."""
+    return math.ceil(len(fixed) / PROMPT_CHARS_PER_TOKEN)
 
 
 def parse_arguments(raw: Any) -> tuple[dict[str, Any], str | None]:
@@ -307,8 +310,8 @@ def run_loop(
     budget: _ContextBudget | None = None
     if context_tokens:
         reserve = getattr(backend, "max_tokens", 0) or 0
-        static = len(system) + len(json.dumps(schemas, default=str))
-        room = int((context_tokens - reserve) * CHARS_PER_TOKEN) - static
+        fixed = prompt_tokens(system + json.dumps(schemas, default=str))
+        room = int((context_tokens - reserve - fixed) * CHARS_PER_TOKEN)
         if room > 0:
             budget = _ContextBudget(room)
             result_byte_cap = max(MIN_RESULT_BYTES, min(result_byte_cap, room // 2))
@@ -317,7 +320,7 @@ def run_loop(
                 "warning",
                 {
                     "message": f"a {context_tokens}-token context cannot hold the system "
-                    f"prompt and tool definitions (about {math.ceil(static / CHARS_PER_TOKEN)} "
+                    f"prompt and tool definitions (about {fixed} "
                     f"tokens) plus a {reserve}-token reply."
                 },
             )
