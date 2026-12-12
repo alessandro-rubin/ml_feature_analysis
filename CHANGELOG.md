@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **You can tell the agent what you know about the data.** `tessa-agent --context
+  FILE` reads a TOML file with a description, units, what channels and classes mean
+  (or an existing channel list as CSV), and channels that must not be used. Those are
+  never loaded. For MCP clients, set `TESSA_CONTEXT`.
+- **The agent can look at the signals**, not only at one row per event:
+  `profile_channels`, `view_series`, `relate_channels` and `search_features`, which
+  tries every ratio and lagged product of two channels and returns those that hold up
+  on other assets. `--prepare` includes the profile.
+- `try_features` creates features, builds a table with them and scores it in one call.
+- `exclude_channels` removes a channel that gives the answer away, with every feature
+  and table built on it, and redoes the table in use.
+- `tessa-eval run --first-seed N`, to test on other datasets than those used for tuning.
+
+### Changed
+- Model runs of `tessa-eval` made before this version no longer count, since the
+  prompt and the tools changed.
+- The fixed prompt is about 8k tokens, measured with the tokenizers of three open
+  models. The estimate for local servers was too high for this part, and now fits it.
+
 ## 0.4.0 — 2026-12-12
 
 **When upgrading:**

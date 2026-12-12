@@ -31,28 +31,45 @@ aggregates cannot see what distinguishes the classes.\
 _PLAYBOOK = """\
 # Exploration playbook
 
-1. describe_data — learn the channel names and the class balance. You cannot
-   write an expression without knowing what the channels are called.
+1. describe_data — learn the channel names, what they measure, and the class
+   balance. You cannot write an expression without the channel names.
 2. build_events — build the lazy per-event dataset.
-3. seed_builtin_features — register a cheap baseline (rolling mean/std, diff).
-4. materialize(table_name="baseline") — build the analysis table. By default NO
+3. profile_channels — see how each channel behaves and how often it is sampled.
+4. seed_builtin_features — register a cheap baseline (rolling mean/std, diff).
+5. materialize(table_name="baseline") — build the analysis table. By default NO
    derived features are included; pass feature_names explicitly.
-5. characterize_classes — the first-pass battery. Read three things from it:
+6. characterize_classes — the first-pass battery. Read three things from it:
    the separability verdict, the top-ranked features, and the WEAKEST CLASS PAIR.
-6. Aim at the weakness. Ask why those two classes look alike under the current
-   features, and what a signal that told them apart would look like.
-7. Invent 3-6 candidate features targeting that weakness. For each, state a
-   physical or statistical reason it should help — a rationale is required.
-   preview_feature first; reject a candidate whose null_fraction is above ~0.3
+7. Aim at the weakness. Ask why those two classes look alike under the current
+   features, and what a signal that told them apart would look like. Look at the
+   signals: view_series shows the course of an event, relate_channels how channels
+   move together, search_features which relations of two channels hold up.
+8. Invent 3-6 candidate features targeting that weakness. Start from what the
+   channels measure and what they mean together; add what the search found, but do
+   not let it replace your own ideas. For each, state a physical or statistical
+   reason it should help — a rationale is required.
+9. try_features — create them, build a table with them and score it against the
+   baseline, in one call. Test ideas early: an idea that is only described in the
+   report counts for nothing. Distrust a feature whose null_fraction is above ~0.3
    or whose n_unique is tiny, since it cannot discriminate anything.
-8. create_feature the survivors, then materialize a NEW table
-   (table_name="augmented_1") including them.
-9. score_features(table="augmented_1", baseline_table="baseline") — did it help?
+   (preview_feature, create_feature, materialize and score_features do the same step
+   by step, for when you need control.)
 10. drop_feature anything that did not earn its place. A feature that was tried
     and failed is itself a finding; the ledger records it either way.
-11. Repeat 6-10 while the gains are still worth having.
+11. Repeat 7-10 while the gains are still worth having.
 12. confirm_on_holdout if the session reserved holdout assets. Then save_run and
     write_report.
+
+# Using what is known about the data
+
+- `background` from create_session and the units and descriptions from describe_data
+  come from the user. Rely on them over a guess from a channel's name, and combine
+  channels in ways their units allow.
+- Where they are silent, say in the report what you assumed a channel to be.
+- A channel that would not be known when the answer is needed, or that encodes the
+  label, makes a perfect and worthless result. Remove it with exclude_channels, which
+  also redoes the baseline. Then carry on from step 7 with the channels that are left:
+  taking the leak out is not the answer yet.
 
 # Writing feature expressions
 
@@ -97,7 +114,8 @@ _OPERATING = """\
 - Turns are limited; tool calls within a turn are not. Send several calls in one
   turn whenever their arguments do not depend on a result you have yet to see.
 - Calls in one turn run in the order you give them, so a turn can hold a chain:
-  build_events, seed_builtin_features, materialize, characterize_classes. Preview
+  build_events, profile_channels, seed_builtin_features, materialize,
+  characterize_classes. Preview
   all your candidate features in one turn, and create, materialize and score the
   survivors in the next. Only create_session has to go alone, for its session_id.
 - If a call in a chain fails, the later ones still run. Resend what failed and

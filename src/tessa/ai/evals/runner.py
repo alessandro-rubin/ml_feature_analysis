@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import time
@@ -20,6 +21,7 @@ from statistics import mean
 from typing import Any, Callable
 
 from tessa.ai import tracing
+from tessa.ai.background import BACKGROUND_ENV
 from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
 from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
 from tessa.ai.prompts import system_prompt
@@ -138,6 +140,7 @@ def run(
     max_requests: int | None = None,
     prepared: bool = True,
     backend_for: Callable[[str], tuple[Any, int | None]] = _backend,
+    first_seed: int = 0,
 ) -> list[dict[str, Any]]:
     """Run what is missing from ``out`` and append it. Returns the new rows."""
     max_turns = max_turns or (TURNS_PREPARED if prepared else TURNS_FROM_SCRATCH)
@@ -165,7 +168,7 @@ def run(
             settings = {"max_turns": max_turns, "prompt": prompt_version()}
         failures = 0
         # Seeds outside: a quota that runs out still leaves every task tried once.
-        for seed in range(seeds):
+        for seed in range(first_seed, first_seed + seeds):
             for task in tasks:
                 if (name, task, seed) in done:
                     continue
@@ -305,7 +308,13 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Any of {', '.join(BASELINES)}, or a model as provider[:model], e.g. openrouter",
     )
     running.add_argument("--tasks", nargs="+", choices=list(TASKS), default=list(TASKS))
-    running.add_argument("--seeds", type=int, default=3, help="Fresh datasets per task")
+    running.add_argument("--seeds", type=int, default=3, help="Datasets per task")
+    running.add_argument(
+        "--first-seed",
+        type=int,
+        default=0,
+        help="Number of the first dataset. After tuning on some, test on others",
+    )
     running.add_argument(
         "--max-turns",
         type=int,
@@ -328,6 +337,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "run":
+        # The user's own context file is about other data.
+        os.environ.pop(BACKGROUND_ENV, None)
         try:
             if args.trace:
                 tracing.enable()
@@ -339,6 +350,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_turns,
                 args.max_requests,
                 prepared=not args.own_setup,
+                first_seed=args.first_seed,
             )
         except RuntimeError as exc:  # a missing key or package, with its remedy
             print(f"\n{exc}\n", file=sys.stderr)

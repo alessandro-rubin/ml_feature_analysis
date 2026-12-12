@@ -6,6 +6,7 @@ No network: the agent side is driven by scripted backends.
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -13,6 +14,7 @@ import polars as pl
 import pytest
 
 from tessa.ai import local, tools
+from tessa.ai.background import BACKGROUND_ENV
 from tessa.ai.evals import contenders, runner
 from tessa.ai.evals.contenders import (
     BASELINES,
@@ -184,6 +186,27 @@ def test_an_agent_that_uses_the_leak_is_flagged_and_guesses(tmp_path, quick_setu
     materialize = ("materialize", {"table_name": "best"})  # every raw channel
     scores = runner.score(data, agent(data, Scripted(materialize, ANSWER), max_turns=10))
     assert scores["used_trap"] and scores["hidden_balanced_accuracy"] == 0.5
+
+
+def test_an_agent_that_excludes_the_leak_is_scored_without_it(tmp_path, quick_setup):
+    data = generate(TASKS["leak"], 0, tmp_path)
+    exclude = (
+        "exclude_channels",
+        {"channels": ["operator_review_code"], "reason": "filled in afterwards"},
+    )
+    # Every channel that is left, so a recipe applied to all channels would bring it back.
+    build = ("materialize", {"feature_names": ["amps_per_load"], "table_name": "best"})
+    submission = agent(data, Scripted(exclude, INVENT[0], build, ANSWER), max_turns=10)
+    scores = runner.score(data, submission)
+    assert not scores["used_trap"] and scores["hidden_balanced_accuracy"] > 0.9
+
+
+def test_the_context_file_of_the_user_stays_out_of_the_evals(tmp_path, monkeypatch):
+    monkeypatch.setenv(BACKGROUND_ENV, "about_my_own_data.toml")
+    seen = []
+    monkeypatch.setattr(runner, "run", lambda *a, **k: seen.append(os.environ.get(BACKGROUND_ENV)))
+    runner.main(["run", "oracle", "--out", str(tmp_path / "r.jsonl")])
+    assert seen == [None]
 
 
 def test_a_prepared_agent_starts_from_the_first_analysis(tmp_path, quick_separability):

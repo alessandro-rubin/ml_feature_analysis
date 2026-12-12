@@ -1,9 +1,9 @@
 """The steps every exploration starts with, run before the model is asked anything.
 
-Opening a session, describing the data, building the events, and characterizing a
-first table leave little to decide, yet cost a model one turn each, about six in
-all. :func:`prepare` takes them over and reports the results as text for the first
-message. Plain text rather than made-up tool calls: it works for every provider.
+Opening a session, describing the data and its channels, building the events, and
+characterizing a first table leave little to decide, yet cost a model one turn each,
+about six in all. :func:`prepare` takes them over and reports the results as text for
+the first message. Plain text rather than made-up tool calls: it works for every provider.
 """
 
 from __future__ import annotations
@@ -43,8 +43,9 @@ def prepare(data_root: str, labels_path: str | None) -> str:
         session_id = created.get("session_id")
         if "error" in created:
             return False
-        for name in ("describe_data", "build_events", "seed_builtin_features"):
-            if "error" in step(name):
+        for name in ("describe_data", "build_events", "profile_channels", "seed_builtin_features"):
+            # A look at the channels helps, but nothing after it depends on it.
+            if "error" in step(name) and name != "profile_channels":
                 return False
         table = step("materialize", table_name=TABLE, feature_names="__all__")
         if table.get("error", {}).get("type") == "BudgetError":
@@ -57,8 +58,8 @@ def prepare(data_root: str, labels_path: str | None) -> str:
 
     session = f" Your session_id is {session_id}." if session_id else ""
     if complete:
-        head = f"Steps 1 to 5 of the playbook are done; do not repeat them.{session}"
-        tail = f'The active table is "{TABLE}". Continue with step 6.'
+        head = f"Steps 1 to 6 of the playbook are done; do not repeat them.{session}"
+        tail = f'The active table is "{TABLE}". Continue with step 7.'
     else:
         head = f"The setup was started for you but did not finish.{session}"
         tail = "Carry on from the step that failed."
