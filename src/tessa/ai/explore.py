@@ -27,9 +27,11 @@ from tessa.features.windows import WindowSpec, materialize
 __all__ = [
     "SEARCH_LAGS",
     "STATISTICS",
+    "UNLABELLED",
     "auc",
     "centred",
     "class_course",
+    "classes_of",
     "event_course",
     "pair_expressions",
     "profile",
@@ -41,6 +43,18 @@ __all__ = [
 
 # Enough events to describe a class; more would only cost time.
 EVENTS_PER_CLASS = 40
+# The one group that events form when none of them has a class.
+UNLABELLED = "unlabelled"
+
+
+def classes_of(column: pl.Series) -> np.ndarray:
+    """The class of every row as text, ``None`` where it is not known.
+
+    When no row has one, they all form a single group, so that the signals can be
+    looked at without labels. Next to known classes, unlabelled rows are no class.
+    """
+    names = column.cast(pl.String)
+    return (names if names.drop_nulls().len() else names.fill_null(UNLABELLED)).to_numpy()
 
 
 def auc(a: np.ndarray, b: np.ndarray) -> float | None:
@@ -113,8 +127,8 @@ def profile(
         feature_registry=features,
         aggregator_registry=statistics,
     )
-    classes = table[cfg.class_col].cast(pl.String).to_numpy()
-    names = sorted(set(classes))
+    classes = classes_of(table[cfg.class_col])
+    names = sorted({c for c in classes if c is not None})
     tries = len(channels) * len(_COMPARED) * len(list(combinations(names, 2)))
 
     rows = []

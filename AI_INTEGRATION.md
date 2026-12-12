@@ -94,7 +94,7 @@ sees your channel names, class balance and analysis results, and with a local
 server none of that is sent to a provider.
 
 The price is reliability and speed. A run is 20-40 turns, each a tool call that
-must be valid JSON against a 20-tool schema, and that is harder for an 8-30B
+must be valid JSON against a 26-tool schema, and that is harder for an 8-30B
 model than for a frontier one. Expect more malformed calls, shallower feature
 ideas and slower turns, and use the largest model your memory allows.
 
@@ -412,6 +412,24 @@ what holds up there, beyond what chance gives with that many events. It used to 
 its best finds with their scores: in our evals the agent then built on weak ones and
 stopped thinking about what the channels measure. An empty result means that no two
 channels tell the classes apart, not that nothing does.
+
+---
+
+## Data without classes
+
+The agent is built to explain known classes, and its playbook is about that. Without
+them it can still look around, given a label table that only names time windows (asset,
+start, end) with the class column left empty:
+
+| Works | Needs classes |
+|---|---|
+| the signal tools, except `search_features` | `search_features` |
+| `create_feature`, `materialize` | `try_features`, `score_features` |
+| `run_analysis` with `anomaly`, `clustering`, `cluster_validation`, `correlation_structure`, `mi_network`, and on windows `changepoint`, `lagged_relations` | `characterize_classes` and the other analyses |
+
+Mind what is missing: nothing here scores a finding the way `separability` scores classes.
+`clustering` returns at least two groups for pure noise, and `changepoint` reports
+changes in any smooth channel. Take the results as places to look.
 
 ---
 

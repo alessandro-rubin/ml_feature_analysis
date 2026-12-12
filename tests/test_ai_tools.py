@@ -9,9 +9,11 @@ import json
 from types import SimpleNamespace
 
 import pandas as pd
+import polars as pl
 import pytest
 
 from tessa.ai import tools
+from tessa.ai.catalog import OVER_TIME
 from tessa.ai.demo_data import generate
 from tessa.ai.session import drop_session
 from tessa.run import Run
@@ -583,3 +585,115 @@ def test_confirm_on_holdout_requires_a_reserved_holdout(built):
     err = tools.confirm_on_holdout(built)["error"]
     assert err["type"] == "InvalidArgument"
     assert "holdout_assets" in err["hint"]
+
+
+# ── data without classes ─────────────────────────────────────────────────────
+
+
+def _open(root, labels, path, **kwargs) -> str:
+    labels.write_parquet(path / "windows.parquet")
+    created = tools.create_session(
+        data_root=str(root), labels_path=str(path / "windows.parquet"), **kwargs
+    )
+    session_id = _ok(created)["session_id"]
+    _ok(tools.build_events(session_id))
+    return session_id
+
+
+@pytest.fixture
+def unlabelled(synthetic_root, synthetic_labels, tmp_path):
+    windows = pl.read_parquet(synthetic_labels).with_columns(pl.lit(None).alias("class"))
+    session_id = _open(synthetic_root, windows, tmp_path)
+    yield session_id
+    drop_session(session_id)
+
+
+def test_without_labels_the_session_says_what_to_pass(synthetic_root):
+    out = _ok(tools.create_session(data_root=str(synthetic_root)))
+    assert "class column left empty" in out["note"] and "build_events" not in out["next"]
+    error = tools.build_events(out["session_id"])["error"]
+    assert "class column left empty" in error["hint"]
+    drop_session(out["session_id"])
+
+
+def test_windows_without_classes_can_be_explored(unlabelled):
+    assert _ok(tools.describe_data(unlabelled))["class_counts"] == {"unlabelled": 24}
+    row = _ok(tools.profile_channels(unlabelled))["rows"][0]
+    assert list(row["by_class"]) == ["unlabelled"] and not row["differs"]
+    series = _ok(tools.view_series(unlabelled, ["vibration"], points=4))
+    assert series["events_per_class"] == {"unlabelled": 24}
+    _ok(tools.relate_channels(unlabelled))
+    _ok(tools.create_feature(unlabelled, "jerk", 'pl.col("vibration").diff().abs()', "movement"))
+    _ok(tools.materialize(unlabelled, feature_names=["jerk"]))
+    for name in ("anomaly", "clustering", "cluster_validation", "correlation_structure"):
+        _ok(tools.run_analysis(unlabelled, name))
+
+
+def test_comparing_classes_that_do_not_exist_is_explained(unlabelled):
+    _ok(tools.materialize(unlabelled))
+    idea = {"name": "jerk", "expression": 'pl.col("vibration").diff()', "rationale": "movement"}
+    for attempt in (
+        tools.search_features(unlabelled),
+        tools.characterize_classes(unlabelled),
+        tools.score_features(unlabelled),
+        tools.try_features(unlabelled, [idea]),
+    ):
+        assert attempt["error"]["type"] == "NoClasses"
+        assert "clustering" in attempt["error"]["hint"]
+    # Excluding a channel rebuilds the table, with nothing to characterize.
+    assert _ok(tools.exclude_channels(unlabelled, ["pressure"], "broken"))["rebuilt"]
+
+
+def test_unlabelled_events_next_to_labelled_ones_are_no_class(
+    synthetic_root, synthetic_labels, tmp_path
+):
+    some = pl.int_range(pl.len()) % 4 == 0
+    labels = pl.read_parquet(synthetic_labels).with_columns(
+        pl.when(some).then(None).otherwise(pl.col("class")).alias("class")
+    )
+    session_id = _open(synthetic_root, labels, tmp_path)
+    assert _ok(tools.describe_data(session_id))["class_counts"]["unlabelled"] == 6
+    rows = _ok(tools.profile_channels(session_id))["rows"]
+    assert set(rows[0]["by_class"]) == {"calm", "jittery"}
+    _ok(tools.materialize(session_id))
+    assert _ok(tools.run_analysis(session_id, "label_spreading"))["scalars"]["n_unlabeled"] == 6
+    drop_session(session_id)
+
+
+@pytest.mark.parametrize("name", sorted(OVER_TIME))
+def test_analyses_over_time_want_windows(built, name):
+    """On one row per event they found nothing, which read as: nothing changed."""
+    _ok(tools.materialize(built))
+    error = tools.run_analysis(built, name)["error"]
+    assert "one row per event" in error["message"] and "tumbling" in error["hint"]
+    _ok(tools.materialize(built, kind="tumbling", every="10m", table_name="windows"))
+    _ok(tools.run_analysis(built, name))
+
+
+# ── what the payloads count and which names are free ─────────────────────────
+
+
+def test_counts_hold_for_any_asset_name_and_label_column(tmp_path):
+    root, path = generate(tmp_path / "data", assets=["WT_01", "WT_02"])
+    labels = pl.read_parquet(path).with_columns(severity=pl.int_range(pl.len()))
+    session_id = _open(root, labels, tmp_path)
+    assert tools.build_events(session_id)["events_per_asset"] == {"WT_01": 8, "WT_02": 8}
+    for table in ({}, {"kind": "tumbling", "every": "1h"}):
+        assert _ok(tools.materialize(session_id, **table))["n_feature_columns"] == 3 * 4
+    drop_session(session_id)
+
+
+@pytest.mark.parametrize("name", ["pressure", "site"])
+def test_a_feature_cannot_take_the_place_of_a_column(built, name):
+    """It used to replace the channel in every table built afterwards."""
+    error = tools.create_feature(built, name, 'pl.col("vibration") * 2', "a test")["error"]
+    assert "reserved" in error["message"]
+
+
+def test_the_agent_is_warned_about_p_values_on_windows(built, quick_separability):
+    _ok(tools.materialize(built))
+    assert "caution" not in _ok(tools.characterize_classes(built))
+    _ok(tools.materialize(built, kind="tumbling", every="1h", table_name="windows"))
+    assert "pairwise" in _ok(tools.characterize_classes(built))["caution"]
+    assert "caution" in _ok(tools.run_analysis(built, "distributions"))
+    assert "caution" not in _ok(tools.run_analysis(built, "separability"))

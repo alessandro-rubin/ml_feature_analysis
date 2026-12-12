@@ -129,7 +129,10 @@ class AgentSession:
             raise KeyError("No table has been materialized yet.")
         if key not in self.runs:
             df = self.table(key)
-            target = self.cfg.class_col if self.cfg.class_col in df.columns else None
+            # A class column that is empty throughout means data without labels.
+            classes = df.get_column(self.cfg.class_col, default=None)
+            labelled = classes is not None and classes.null_count() < len(classes)
+            target = self.cfg.class_col if labelled else None
             self.runs[key] = Run(
                 df,
                 target_col=target,

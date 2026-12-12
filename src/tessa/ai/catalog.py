@@ -26,6 +26,9 @@ __all__ = [
     "analysis_entry",
     "analysis_catalogue",
     "compact_catalogue",
+    "label_free_analyses",
+    "COUNTS_ROWS",
+    "OVER_TIME",
     "coerce_params",
     "validate_params",
     "UnknownAnalysis",
@@ -53,9 +56,9 @@ _DESCRIPTIONS: dict[str, str] = {
     "pairwise": "For each pair of classes, rank features by Cliff's delta, KS statistic and "
     "AUC. Use this to find what separates one specific pair, not all classes at once.",
     "clustering": "KMeans/DBSCAN/HDBSCAN over the feature matrix with PCA/UMAP embeddings; "
-    "reports the best k and how clusters line up with the labels.",
-    "cluster_validation": "Is the clustering real? Hopkins statistic for cluster tendency plus "
-    "permutation p-values for ARI and V-measure against the labels.",
+    "reports the best k and, when there are labels, how clusters line up with them.",
+    "cluster_validation": "Is the clustering real? Hopkins statistic for cluster tendency plus, "
+    "when there are labels, permutation p-values for ARI and V-measure against them.",
     "importance_stability": "Bootstrap the importance ranking to get confidence intervals and "
     "Spearman agreement between methods — shows whether a top feature is stably top.",
     "separability": "The headline question: are the classes distinguishable at all? "
@@ -66,12 +69,14 @@ _DESCRIPTIONS: dict[str, str] = {
     "unlabelled ones.",
     "pu_learning": "Positive-unlabelled learning: bagged scoring of unlabelled rows given one "
     "known positive class. Requires positive_label.",
-    "changepoint": "Two-sided CUSUM per (asset, channel) with a Monte-Carlo-calibrated "
-    "threshold. Runs on raw per-sample data, not the period table.",
+    "changepoint": "When did an asset start to behave differently? Two-sided CUSUM per "
+    "(asset, channel). Needs a table of windows over time (kind='tumbling'). Reliable only where "
+    "one window hardly depends on the one before: a smooth channel gives false alarms.",
     "correlation_structure": "Cluster features by |Spearman|, flag near-duplicate channels and "
     "suggest a non-redundant keep set.",
-    "lagged_relations": "Exploratory lead/lag association between channels relative to a "
-    "reference channel. Association, not causation.",
+    "lagged_relations": "Which of two channels moves first? Strongest correlation over a range "
+    "of lags, within events; every pair, or one reference channel. Association, not causation. "
+    "Needs a table of windows over time (kind='tumbling').",
     "mi_network": "Nonlinear dependence graph between features via mutual information.",
 }
 
@@ -100,13 +105,16 @@ _RESULT_KEYS: dict[str, list[str]] = {
 _CAVEATS: dict[str, str] = {
     "classifier": "run_lgb/run_xgb default to True but silently fall back to "
     "random-forest-only when lightgbm/xgboost are not installed.",
-    "clustering": "HDBSCAN and UMAP need the 'clustering' extra; those parts are skipped "
-    "when it is absent.",
+    "clustering": "UMAP needs the 'clustering' extra; without it the embedding is PCA only.",
     "pu_learning": "positive_label is required.",
-    "changepoint": "Expects per-sample data — materialize with kind='per_sample', not the "
-    "period-aggregate table.",
-    "lagged_relations": "Expects per-sample data.",
+    "changepoint": "Materialize with kind='tumbling' first. A series of fewer than 10 windows is "
+    "not examined: see n_series_too_short before concluding that nothing changed.",
+    "lagged_relations": "Materialize with kind='tumbling' first. Lags count windows, and only "
+    "those under a third of an event can be found.",
 }
+
+# These follow channels over time: a table with one row per event has no time axis.
+OVER_TIME = frozenset({"changepoint", "lagged_relations"})
 
 
 @dataclass(frozen=True)
@@ -144,6 +152,15 @@ def _json_type(annotation: Any) -> str:
 
 def analysis_names() -> list[str]:
     return sorted(_ANALYSES)
+
+
+# Their p-values or intervals count rows, so several windows per event inflate them.
+COUNTS_ROWS = frozenset({"cluster_validation", "distributions", "importance_stability", "pairwise"})
+
+
+def label_free_analyses() -> list[str]:
+    """The analyses that run on data without classes."""
+    return [n for n in analysis_names() if getattr(_ANALYSES[n], "needs_labels", "full") == "none"]
 
 
 def _cls(name: str):

@@ -25,7 +25,7 @@ import os
 import typing
 from itertools import combinations
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 import polars as pl
@@ -33,11 +33,14 @@ import polars as pl
 from tessa.ai import explore, render, tracing
 from tessa.ai.background import find_background
 from tessa.ai.catalog import (
+    COUNTS_ROWS,
+    OVER_TIME,
     UnknownAnalysis,
     analysis_entry,
     analysis_names,
     coerce_params,
     compact_catalogue,
+    label_free_analyses,
 )
 from tessa.ai.expressions import ExpressionError, allowlist_reference
 from tessa.ai.expressions import compile_aggregator_expression, compile_feature_expression
@@ -205,8 +208,43 @@ def _output_dir(output_dir: str) -> Path:
 
 def _need_labels(s: AgentSession) -> pl.DataFrame:
     if s.labels is None:
-        raise ToolError("OrderError", "No labels loaded.", "Call create_session with labels_path.")
+        raise ToolError("OrderError", "No labels loaded.", _WINDOWS_HINT)
     return s.labels
+
+
+# Events, and so every table, are cut out of the recordings by the label table.
+_WINDOWS_HINT = (
+    "Call create_session with labels_path. For data without classes, pass a table of time "
+    "windows: asset, start, end, and a class column left empty."
+)
+
+
+def _need_classes(classes: Iterable[Any]) -> None:
+    """Comparing classes takes at least two of them."""
+    known = sorted({str(c) for c in classes if c is not None} - {explore.UNLABELLED})
+    if len(known) < 2:
+        raise ToolError(
+            "NoClasses",
+            f"There are no classes to compare: the events have {known or 'none'}.",
+            "Look at the data itself: view_series, relate_channels, and run_analysis with "
+            f"{', '.join(label_free_analyses())}.",
+        )
+
+
+def _windows_caution(s: AgentSession, table: str) -> dict[str, str]:
+    """What to mind on a table with several rows per event; empty for one row each."""
+    rows = s.tables[table]
+    if rows["event_id"].n_unique() == rows.height:
+        return {}
+    return {
+        "caution": "This table has several windows per event. separability allows for that; "
+        f"the p-values and intervals of {', '.join(sorted(COUNTS_ROWS))} do not and are far "
+        "too confident. Use a table with one row per event for those."
+    }
+
+
+def _class_name(value: Any) -> str:
+    return explore.UNLABELLED if value is None else str(value)
 
 
 def _need_events(s: AgentSession) -> dict[str, pl.LazyFrame]:
@@ -260,15 +298,13 @@ def _signals(s: AgentSession, names: list[str] | None, at_most: int | None = Non
 
 
 def _event_classes(s: AgentSession) -> dict[str, str]:
-    """The class of every built event."""
+    """The class of every built event that has one, or "unlabelled" for all if none has."""
     cc = s.cfg.class_col
     events = _need_events(s)
     firsts = pl.collect_all([lf.select(pl.col(cc).first()) for lf in events.values()])
-    return {
-        key: str(df[cc][0])
-        for key, df in zip(events, firsts, strict=True)
-        if df.height and df[cc][0] is not None
-    }
+    found = {k: df[cc].cast(pl.String)[0] for k, df in zip(events, firsts, strict=True) if len(df)}
+    names = explore.classes_of(pl.Series(list(found.values()), dtype=pl.String))
+    return {key: name for key, name in zip(found, names, strict=True) if name is not None}
 
 
 def _need_table(s: AgentSession, table: str | None) -> str:
@@ -365,10 +401,10 @@ def create_session(
         s.labels = _load_label_table(path, labels_sheet, s.cfg)
         out.update(_label_summary(s))
     else:
-        out["note"] = "No labels loaded; only unsupervised analyses will be available."
+        out["note"] = f"No labels loaded, so only describe_data will work. {_WINDOWS_HINT}"
     if told := _background_summary(s, out.get("class_counts")):
         out["background"] = told
-    out["next"] = "describe_data, then build_events"
+    out["next"] = "describe_data, then build_events" if labels_path else "describe_data"
     return out
 
 
@@ -390,7 +426,9 @@ def _label_summary(s: AgentSession) -> dict[str, Any]:
     summary: dict[str, Any] = {"n_events": labels.height, "columns": labels.columns}
     if cc in labels.columns:
         counts = labels.group_by(cc).len().sort(cc)
-        summary["class_counts"] = {str(r[cc]): int(r["len"]) for r in counts.iter_rows(named=True)}
+        summary["class_counts"] = {
+            _class_name(r[cc]): int(r["len"]) for r in counts.iter_rows(named=True)
+        }
     if ac in labels.columns:
         summary["assets"] = sorted(str(a) for a in labels[ac].unique().to_list())
     if s.holdout_assets:
@@ -451,7 +489,7 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
         if ac in s.labels.columns and cc in s.labels.columns:
             per = s.labels.group_by([ac, cc]).len().sort([ac, cc])
             out["events_per_asset_class"] = [
-                {"asset": str(r[ac]), "class": str(r[cc]), "n": int(r["len"])}
+                {"asset": str(r[ac]), "class": _class_name(r[cc]), "n": int(r["len"])}
                 for r in per.iter_rows(named=True)
             ]
     return out
@@ -482,9 +520,8 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
     s.event_columns = columns
     s.events = _load_events(s, labels)
     per_asset: dict[str, int] = {}
-    for eid in s.events:
-        asset = eid.split("_")[0]
-        per_asset[asset] = per_asset.get(asset, 0) + 1
+    for asset, _, _ in s.events.windows.values():
+        per_asset[str(asset)] = per_asset.get(str(asset), 0) + 1
     return {
         "session_id": session_id,
         "n_events": len(s.events),
@@ -564,6 +601,8 @@ def exclude_channels(session_id: str, channels: list[str], reason: str) -> dict:
         return out | {"rebuilt": rebuilt}
     out["rebuilt"] = {k: rebuilt[k] for k in ("table", "shape")}
     digest = characterize_classes(session_id, table=in_use)
+    if "error" in digest:  # without classes to compare there is nothing to redo
+        return out
     return out | {k: v for k, v in digest.items() if k not in out}
 
 
@@ -764,6 +803,7 @@ def search_features(
     lags = sorted({abs(int(x)) for x in (explore.SEARCH_LAGS if lags is None else lags)})
     if len(names) < 2 or len(lags) > 8:
         raise ToolError("InvalidArgument", "Give at least 2 channels and at most 8 lags.")
+    _need_classes(_event_classes(s).values())
     operands = {}
     for name in names:
         entry = s.ledger_entry(name)
@@ -1069,12 +1109,13 @@ def create_feature(
             "A rationale is required.",
             "Say what you expect this feature to capture.",
         )
-    reserved = {"event_id", s.cfg.asset_col, s.cfg.class_col, s.cfg.timestamp_col}
-    if name in reserved:
+    # Under the name of an existing column it would replace that column in every table.
+    ids = {"event_id", s.cfg.asset_col, s.cfg.class_col, s.cfg.timestamp_col}
+    if name in ids | set(s.channels()) | set(getattr(s.events, "label_cols", ())):
         raise ToolError(
             "InvalidArgument",
             f"{name!r} is a reserved column name.",
-            f"Reserved: {sorted(reserved)}.",
+            "It is a channel or a label column of the data; pick another name.",
         )
     if name in s.features:
         if not replace:
@@ -1137,6 +1178,7 @@ def try_features(
     s = _session(session_id)
     first = "baseline" if "baseline" in s.tables else next(iter(s.tables), None)
     base = _need_table(s, baseline_table or first)
+    _need_classes(s.tables[base][s.cfg.class_col].unique())
     if not features:
         raise ToolError("InvalidArgument", "Give at least one feature.")
     if table_name in s.tables:
@@ -1378,19 +1420,19 @@ def materialize(
             if table_name not in entry.tables:
                 entry.tables.append(table_name)
 
-    id_like = {"event_id", s.cfg.asset_col, s.cfg.class_col, "start", "end"}
+    not_features = {s.cfg.timestamp_col, *getattr(events, "label_cols", ())}
     out: dict[str, Any] = {
         "session_id": session_id,
         "table": table_name,
         "shape": list(df.shape),
-        "n_feature_columns": sum(1 for c in df.columns if c not in id_like),
+        "n_feature_columns": sum(1 for c in df.columns if c not in not_features),
         "columns_sample": df.columns[:40],
         "n_columns": len(df.columns),
     }
     if s.cfg.class_col in df.columns:
         counts = df.group_by(s.cfg.class_col).len().sort(s.cfg.class_col)
         out["class_counts"] = {
-            str(r[s.cfg.class_col]): int(r["len"]) for r in counts.iter_rows(named=True)
+            _class_name(r[s.cfg.class_col]): int(r["len"]) for r in counts.iter_rows(named=True)
         }
     return out
 
@@ -1443,6 +1485,13 @@ def run_analysis(
     s = _session(session_id)
     key = _need_table(s, table)
     kwargs = coerce_params(name, params)
+    if name in OVER_TIME and s.cfg.timestamp_col not in s.tables[key].columns:
+        raise ToolError(
+            "InvalidArgument",
+            f"{name} follows channels over time, but {key!r} has one row per event.",
+            "Call materialize with kind='tumbling', an `every` such as '1h' and another "
+            "table_name, then run this on that table.",
+        )
     run = s.run_for(key)
     replaced = bool(kwargs) and name in run.ctx.results
     try:
@@ -1462,6 +1511,8 @@ def run_analysis(
         )
     payload = render.result_payload(result, max_rows=max_rows, frames=include_frames)
     payload.update(session_id=session_id, table=key)
+    if name in COUNTS_ROWS:
+        payload.update(_windows_caution(s, key))
     if replaced:
         payload["replaced_previous"] = True
         payload["note"] = (
@@ -1554,8 +1605,9 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
     """
     s = _session(session_id)
     key = _need_table(s, table)
+    _need_classes(s.tables[key][s.cfg.class_col].unique())
     run = s.run_for(key)
-    digest: dict[str, Any] = {"session_id": session_id, "table": key}
+    digest: dict[str, Any] = {"session_id": session_id, "table": key} | _windows_caution(s, key)
     skipped = _run_all(run, ("distributions", "importance", "pairwise", "separability"))
     if skipped:
         digest["skipped"] = skipped
@@ -1667,6 +1719,7 @@ def score_features(
     """
     s = _session(session_id)
     key = _need_table(s, table)
+    _need_classes(s.tables[key][s.cfg.class_col].unique())
     run = s.run_for(key)
     skipped = _run_all(run, ("separability", "importance", "pairwise"))
     current = _separability_summary(run)
