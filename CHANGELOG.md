@@ -3,6 +3,9 @@
 ## Unreleased
 
 ### Fixed
+- **A feature expression can no longer hang the process with constants.** Python
+  computed `9**9**9` or `"a" * 10**10` while building the expression, before the
+  preview or any budget applied. Such constants are now rejected.
 - **The `materialize` tool keeps requested features when `sources` is given.**
   With both `sources` and `feature_names`, the features were left out of the
   table without a warning while the ledger listed them as included, so an agent
