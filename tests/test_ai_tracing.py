@@ -72,7 +72,7 @@ class StubBackend:
 
     def complete(self, system, messages, schemas):
         step = self.script.pop(0)
-        if isinstance(step, Exception):
+        if isinstance(step, BaseException):
             raise step
         return step
 
@@ -170,9 +170,9 @@ def test_every_kind_of_failed_call_is_recorded_once_as_an_error(client, turn, ki
 
 def test_a_crashed_run_is_still_flushed(client):
     pytest.importorskip("langfuse")
-    with pytest.raises(ConnectionError):
+    with pytest.raises(KeyboardInterrupt):
         with tracing.run_trace("stub", "stub-1", "a goal"):
-            run_loop(StubBackend(ConnectionError("502")), "sys", "go")
+            run_loop(StubBackend(KeyboardInterrupt()), "sys", "go")
     assert client.flushed == 1
 
 
@@ -210,13 +210,18 @@ def test_anthropic_usage_is_already_exclusive():
 
 
 @pytest.mark.parametrize(
-    "raw",
+    "turn",
     [
-        _ns(choices=[_ns(message=_ns(reasoning="because"))]),
-        _ns(choices=[_ns(message=_ns(reasoning_content="because"))]),
-        _ns(content=[_ns(type="thinking", thinking="because"), _ns(type="text", text="x")]),
+        BackendTurn(text="x", reasoning="because"),
+        BackendTurn(
+            text="x",
+            raw=_ns(content=[_ns(type="thinking", thinking="because"), _ns(type="text", text="x")]),
+        ),
     ],
 )
-def test_reasoning_is_captured_from_every_backend(raw):
-    message = tracing.assistant_message(BackendTurn(text="x", raw=raw))
-    assert message == {"role": "assistant", "content": "x", "reasoning": "because"}
+def test_reasoning_is_captured_from_every_backend(turn):
+    assert tracing.assistant_message(turn) == {
+        "role": "assistant",
+        "content": "x",
+        "reasoning": "because",
+    }

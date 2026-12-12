@@ -14,6 +14,7 @@ import json
 import sys
 import tempfile
 import time
+from functools import partial
 from pathlib import Path
 from statistics import mean
 from typing import Any, Callable
@@ -103,16 +104,29 @@ def _load(path: Path) -> list[dict[str, Any]]:
     return [r for r in rows if r["suite"] == SUITE and r.get("prompt", current) == current]
 
 
-def _backend(spec: str) -> Any:
-    """``provider`` or ``provider:model``, e.g. ``openrouter:qwen/qwen3.8-27b``."""
+def _backend(spec: str) -> tuple[Any, int | None]:
+    """The backend for ``provider`` or ``provider:model``, and the window to stay inside.
+
+    ``openrouter:qwen/qwen3.8-27b``, for example, or ``ollama:qwen3:8b``. A local
+    server is checked first, as ``tessa-agent`` does.
+    """
     provider, _, model = spec.partition(":")
     if provider == "anthropic":
         from tessa.ai.backend_anthropic import DEFAULT_MODEL, build_backend
 
-        return build_backend(model=model or DEFAULT_MODEL)
-    from tessa.ai.backend_openai import build_backend
+        return build_backend(model=model or DEFAULT_MODEL), None
+    from tessa.ai.backend_openai import DEFAULT_MAX_TOKENS, PROVIDERS, build_backend
 
-    return build_backend(provider=provider, model=model or None)
+    if provider in PROVIDERS and PROVIDERS[provider].local:
+        from tessa.ai.local import probe
+
+        found = probe(provider, model=model or None)
+        for warning in found.warnings:
+            print(f"  warning: {warning}")
+        window = found.context_length
+        reply = min(DEFAULT_MAX_TOKENS, window // 4) if window else None
+        return build_backend(provider=provider, model=found.model, max_tokens=reply), window
+    return build_backend(provider=provider, model=model or None), None
 
 
 def run(
@@ -123,7 +137,7 @@ def run(
     max_turns: int | None = None,
     max_requests: int | None = None,
     prepared: bool = True,
-    backend_for: Callable[[str], Any] = _backend,
+    backend_for: Callable[[str], tuple[Any, int | None]] = _backend,
 ) -> list[dict[str, Any]]:
     """Run what is missing from ``out`` and append it. Returns the new rows."""
     max_turns = max_turns or (TURNS_PREPARED if prepared else TURNS_FROM_SCRATCH)
@@ -134,10 +148,21 @@ def run(
     rows: list[dict[str, Any]] = []
     spent = 0
     for spec in contenders:
-        backend = None if spec in BASELINES else backend_for(spec)
-        name = spec if backend is None else f"{backend.name}:{backend.model}"
-        if backend is not None and not prepared:
-            name += " (own setup)"  # a different question, so never mixed with the rest
+        backend, window = (None, None) if spec in BASELINES else backend_for(spec)
+        if backend is None:
+            name, model, solve, settings = spec, "none", BASELINES[spec], {}
+        else:
+            # Its own setup is a different question, so never mixed with the rest.
+            name = f"{backend.name}:{backend.model}" + ("" if prepared else " (own setup)")
+            model = backend.model
+            solve = partial(
+                agent,
+                backend=backend,
+                max_turns=max_turns,
+                prepared=prepared,
+                context_tokens=window,
+            )
+            settings = {"max_turns": max_turns, "prompt": prompt_version()}
         failures = 0
         # Seeds outside: a quota that runs out still leaves every task tried once.
         for seed in range(seeds):
@@ -151,7 +176,7 @@ def run(
                     if spent + max_turns + 1 > max_requests:
                         print(f"  {name} {task} #{seed}: left for later, request budget reached")
                         continue
-                row = _run_one(name, backend, task, seed, max_turns, prepared)
+                row = _run_one(name, model, task, seed, solve, settings)
                 spent += row.get("requests", 0)
                 failures = failures + 1 if row["status"] == "api_error" else 0
                 with out.open("a", encoding="utf-8") as f:
@@ -162,17 +187,21 @@ def run(
 
 
 def _run_one(
-    name: str, backend: Any, task: str, seed: int, max_turns: int, prepared: bool
+    name: str,
+    model: str,
+    task: str,
+    seed: int,
+    solve: Callable[[Dataset], Submission],
+    settings: dict[str, Any],
 ) -> dict[str, Any]:
     row: dict[str, Any] = {"suite": SUITE, "contender": name, "task": task, "seed": seed}
-    if backend is not None:
-        row |= {"max_turns": max_turns, "prompt": prompt_version()}
+    row |= settings
     # Windows keeps memory-mapped parquet files open a little longer than we do.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         data = generate(TASKS[task], seed, Path(tmp))
         with tracing.run_trace(
             name.partition(":")[0],
-            getattr(backend, "model", "none"),
+            model,
             data.task.goal,
             name="solve-eval-task",
             tags=["eval"],
@@ -180,10 +209,7 @@ def _run_one(
             | ({"prompt": row["prompt"]} if "prompt" in row else {}),
         ) as root:
             started = time.perf_counter()
-            if backend is None:
-                submission = BASELINES[name](data)
-            else:
-                submission = agent(data, backend, max_turns, prepared)
+            submission = solve(data)
             row["seconds"] = round(time.perf_counter() - started, 1)
             row |= {"status": submission.status, "verdict": submission.verdict, **submission.stats}
             scores = score(data, submission)

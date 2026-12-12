@@ -134,13 +134,9 @@ def run_trace(
 
 def _reasoning(turn: Any) -> str:
     """What the model thought before acting, where the provider returns it."""
-    choices = getattr(turn.raw, "choices", None)
-    if choices:
-        message = choices[0].message
-        # OpenRouter and Groq say `reasoning`; some local servers `reasoning_content`.
-        return getattr(message, "reasoning", None) or (
-            getattr(message, "reasoning_content", None) or ""
-        )
+    if turn.reasoning:
+        return turn.reasoning
+    # The Anthropic backend keeps thinking in the raw blocks it sends back verbatim.
     blocks = getattr(turn.raw, "content", None) or []
     return "\n".join(b.thinking for b in blocks if getattr(b, "type", "") == "thinking")
 

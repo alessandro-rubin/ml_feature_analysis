@@ -12,7 +12,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from tessa.ai import tools
+from tessa.ai import local, tools
 from tessa.ai.evals import contenders, runner
 from tessa.ai.evals.contenders import (
     BASELINES,
@@ -23,6 +23,7 @@ from tessa.ai.evals.contenders import (
     parse_answer,
 )
 from tessa.ai.evals.tasks import TASKS, generate
+from tessa.ai.local import ProbeResult
 from tessa.ai.loop import BackendTurn, ToolCall
 from tessa.ai.session import list_sessions
 
@@ -120,14 +121,16 @@ class Scripted:
         messages.append({"role": "assistant", "content": turn.text})
 
     def append_results(self, messages, results):
-        for _, payload in results:
-            self.sid = self.sid or json.loads(payload).get("session_id")
+        for call, payload in results:
+            if call.name == "create_session":  # the latest one is the one in use
+                self.sid = json.loads(payload)["session_id"]
             messages.append({"role": "tool", "content": payload})
 
     def complete(self, system, messages, tools):
         self.seen = json.dumps(messages)
         self.opening = messages[0]["content"]
-        if given := re.search(r"session_id is (\w+)", self.opening):
+        given = re.search(r"session_id is (\w+)", self.opening)
+        if given and self.sid is None:
             self.sid = given.group(1)
         step = self.steps.pop(0)
         if isinstance(step, Exception):
@@ -136,7 +139,7 @@ class Scripted:
         if isinstance(step, str):
             return BackendTurn(text=step, stop_reason="stop", usage=usage)
         name, arguments = step
-        if self.sid:
+        if self.sid and name != "create_session":
             arguments = {"session_id": self.sid, **arguments}
         return BackendTurn(tool_calls=[ToolCall("c", name, arguments)], usage=usage)
 
@@ -211,24 +214,10 @@ def test_an_agent_learns_nothing_about_the_hidden_data_or_the_machine(
 def test_the_session_holding_the_named_table_is_scored(tmp_path, quick_setup):
     data = generate(TASKS["ratio"], 0, tmp_path)
 
-    class SecondSession(Scripted):
-        def append_results(self, messages, results):
-            super().append_results(messages, results)
-            opened = json.loads(results[0][1])
-            if results[0][0].name == "create_session":
-                self.sid, self.given = opened["session_id"], None
-
-        def complete(self, system, messages, tools):
-            mine = self.sid
-            turn = super().complete(system, messages, tools)
-            if hasattr(self, "given") and turn.tool_calls:
-                turn.tool_calls[0].arguments["session_id"] = mine
-            return turn
-
     other = ("materialize", {"table_name": "other"})
     for _ in range(3):  # session ids are random, and so was the order
-        backend = SecondSession(*INVENT, *START, other, ANSWER)
-        submission = agent(data, backend, max_turns=10)
+        submission = agent(data, Scripted(*INVENT, *START, other, ANSWER), max_turns=10)
+        assert submission.stats["tool_errors"] == 0
         assert submission.stats["table"] == "best"
         assert "amps_per_load" in submission.stats["features"]
 
@@ -247,12 +236,21 @@ def test_sessions_do_not_pile_up(tmp_path, quick_setup):
     assert list_sessions() == before
 
 
+def test_a_local_model_is_checked_and_kept_inside_its_window(monkeypatch):
+    found = ProbeResult("ollama", "http://x/v1", "qwen3:8b", 16_000, warnings=["on the CPU"])
+    asked = {}
+    monkeypatch.setattr(local, "probe", lambda server, model: asked.update(m=model) or found)
+    backend, window = runner._backend("ollama:qwen3:8b")
+    assert asked == {"m": "qwen3:8b"} and window == 16_000
+    assert (backend.model, backend.max_tokens) == ("qwen3:8b", 4_000)
+
+
 # ── running and resuming ─────────────────────────────────────────────────────
 
 
 def _run(tmp_path, backend, **kw):
     options = dict(tasks=["ratio"], seeds=1, out=tmp_path / "r.jsonl")
-    return runner.run(["scripted"], backend_for=lambda spec: backend, **{**options, **kw})
+    return runner.run(["scripted"], backend_for=lambda spec: (backend, None), **{**options, **kw})
 
 
 def test_finished_runs_are_skipped_and_api_failures_retried(tmp_path, quick_setup):

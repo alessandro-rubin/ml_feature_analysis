@@ -237,10 +237,17 @@ def parse_answer(text: str) -> dict[str, Any]:
     return answer if isinstance(answer, dict) else {}
 
 
-def agent(data: Dataset, backend: Any, max_turns: int, prepared: bool = True) -> Submission:
+def agent(
+    data: Dataset,
+    backend: Any,
+    max_turns: int,
+    prepared: bool = True,
+    context_tokens: int | None = None,
+) -> Submission:
     """Let a model explore the visible data with the tools it has in ``tessa-agent``.
 
     With ``prepared``, it starts from the first analysis instead of an empty session.
+    ``context_tokens`` is the window to stay inside, for a model on a local server.
     """
     metered = _Metered(backend)
     calls = {"tool_calls": 0, "tool_errors": 0}
@@ -250,27 +257,27 @@ def agent(data: Dataset, backend: Any, max_turns: int, prepared: bool = True) ->
         if kind == "result":
             calls["tool_calls"] += 1
             calls["tool_errors"] += bool(payload["failed"])
-        elif kind == "error":  # the loop swallows a failed closing turn
+        elif kind == "error":  # a model call failed; the loop ends the run and goes on
             failure.append(payload["message"])
 
     before = set(list_sessions())
-    text, stopped = "", ""
     # Relative paths: nothing hints at the hidden data next door, and traces
     # carry no home directory. Reports the model writes land here as well.
     with chdir(data.visible_root.parent):
         where = ("data", "data/labels.parquet")
         setup = (prepare(*where), max_turns) if prepared else ()
         opening = opening_message(data.task.goal + _ANSWER, *where, *setup)
-        try:
-            result = run_loop(
-                metered, system_prompt(), opening, max_turns=max_turns, on_event=on_event
-            )
-            text, stopped = result.final_text, result.stopped_because
-        except Exception as exc:  # tools never raise, so this is the provider
-            failure.append(f"{type(exc).__name__}: {exc}")
+        result = run_loop(
+            metered,
+            system_prompt(),
+            opening,
+            max_turns=max_turns,
+            context_tokens=context_tokens,
+            on_event=on_event,
+        )
 
     ours = [get_session(i) for i in list_sessions() if i not in before]
-    answer = parse_answer(text)
+    answer = parse_answer(result.final_text)
     verdict = str(answer.get("verdict", "")).strip().lower()
     submission = Submission(
         verdict=verdict if verdict in VERDICTS else None,
@@ -279,8 +286,8 @@ def agent(data: Dataset, backend: Any, max_turns: int, prepared: bool = True) ->
             "input_tokens": metered.input_tokens,
             "output_tokens": metered.output_tokens,
             "cost": metered.cost,
-            "stopped": stopped,
-            "report": text,
+            "stopped": result.stopped_because,
+            "report": result.final_text,
             **calls,
         },
     )

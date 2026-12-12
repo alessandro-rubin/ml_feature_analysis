@@ -25,7 +25,7 @@ class OneAnswer:
 @pytest.fixture
 def backend(monkeypatch):
     stub = OneAnswer()
-    monkeypatch.setattr(cli, "_build_backend", lambda args: stub)
+    monkeypatch.setattr(cli, "_build_backend", lambda args: (stub, None))
     return stub
 
 
@@ -47,6 +47,15 @@ def test_prepare_hands_the_first_analysis_to_the_model(backend, arguments, monke
     assert f"prepared from {arguments[3]}" in backend.opening
     assert "You have 7 turns" in backend.opening
     assert "Start by creating a session" not in backend.opening
+
+
+def test_an_api_failure_ends_the_run_without_a_traceback(backend, arguments, capsys, monkeypatch):
+    def fail(*_):
+        raise ConnectionError("502")
+
+    monkeypatch.setattr(backend, "complete", fail)
+    assert cli.main(arguments) == 1
+    assert "ConnectionError: 502" in capsys.readouterr().out
 
 
 def test_trace_without_credentials_explains_itself(backend, arguments, monkeypatch, capsys):
