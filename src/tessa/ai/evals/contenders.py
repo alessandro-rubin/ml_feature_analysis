@@ -25,6 +25,7 @@ import polars as pl
 from sklearn.metrics import roc_auc_score
 
 from tessa.ai import tracing
+from tessa.ai.evals.claims import unsupported_numbers
 from tessa.ai.evals.tasks import Dataset
 from tessa.ai.explore import pair_expressions
 from tessa.ai.expressions import compile_feature_expression
@@ -237,12 +238,14 @@ def agent(
     """
     metered = _Metered(backend)
     calls = {"tool_calls": 0, "tool_errors": 0}
+    shown: list[str] = []
     failure: list[str] = []
 
     def on_event(kind: str, payload: dict) -> None:
         if kind == "result":
             calls["tool_calls"] += 1
             calls["tool_errors"] += bool(payload["failed"])
+            shown.append(payload["payload"])
         elif kind == "error":  # a model call failed; the loop ends the run and goes on
             failure.append(payload["message"])
 
@@ -274,6 +277,9 @@ def agent(
             "cost": metered.cost,
             "stopped": result.stopped_because,
             "report": result.final_text,
+            "unsupported_numbers": unsupported_numbers(
+                result.final_text, " ".join([opening, *shown])
+            ),
             **calls,
         },
     )

@@ -179,6 +179,7 @@ def test_an_agent_is_scored_on_the_table_it_names(tmp_path):
     assert scores["hidden_balanced_accuracy"] > 0.9
     assert submission.stats["requests"] == 6 and submission.stats["input_tokens"] == 600
     assert submission.stats["features"] == {"amps_per_load": INVENT[0][1]["expression"]}
+    assert submission.stats["unsupported_numbers"] == []
 
 
 def test_an_agent_that_uses_the_leak_is_flagged_and_guesses(tmp_path, quick_setup):
@@ -243,6 +244,12 @@ def test_the_session_holding_the_named_table_is_scored(tmp_path, quick_setup):
         assert submission.stats["tool_errors"] == 0
         assert submission.stats["table"] == "best"
         assert "amps_per_load" in submission.stats["features"]
+
+
+def test_a_number_the_agent_made_up_is_recorded(tmp_path, quick_setup):
+    data = generate(TASKS["ratio"], 0, tmp_path)
+    submission = agent(data, Scripted("The accuracy is 0.98765."), max_turns=10)
+    assert submission.stats["unsupported_numbers"] == ["0.98765"]
 
 
 def test_giving_no_usable_answer_scores_as_guessing(tmp_path, quick_setup):

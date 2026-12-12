@@ -14,6 +14,8 @@
 - `try_features` creates features, builds a table with them and scores it in one call.
 - `exclude_channels` removes a channel that gives the answer away, with every feature
   and table built on it, and redoes the table in use.
+- `tessa-eval` checks what the reports say: numbers that occur in nothing the model was
+  shown and, with `tessa-eval judge MODEL`, explanations of channels that are noise.
 - `tessa-eval run --first-seed N`, to test on other datasets than those used for tuning.
 
 ### Changed
