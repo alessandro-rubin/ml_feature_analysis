@@ -394,6 +394,11 @@ numbers rather than as a plot. They take raw channels, or features the model mad
 | `relate_channels` | How do two channels move together, and which one moves first? |
 | `search_features` | Which ratios and lagged products of two channels separate the classes, also on other assets? |
 
+`profile_channels` and `relate_channels` mark with `differs` what is beyond chance, given
+the number of events and of comparisons, and `relate_channels` only lists the pairs that
+are not related. Among many small differences the largest always looks like something,
+and an agent readily finds a physical story for it.
+
 `profile_channels` also points out two things that make a result look better than it
 is: a channel that takes only a few values and yet separates the classes, which may be
 the label in disguise, and classes whose events differ in length, since minima and
@@ -629,6 +634,8 @@ the model to end with `confirm_on_holdout`.
 
 - Turn cap (default 40). On exceed, one final tool-free turn is requested so a
   capped run still produces a written report.
+- The results of the last four turns before the cap say how many turns are left, and
+  ask for untested ideas to be tested.
 - Consecutive-failure cap (default 5), the guard against a weaker model looping
   on a call it cannot get right.
 - All tool results from one assistant turn are returned together; splitting them
@@ -712,6 +719,25 @@ tools, not that it adds anything to them.
 and the table it would use on new data. That table is rebuilt, trained on the
 visible assets and scored on the hidden ones. Delivering nothing usable scores as
 guessing (0.5). Provider errors are counted separately and are not scored.
+
+**What the reports say** is checked as well, since a right verdict can come with a wrong
+explanation. Three counts per contender:
+
+- *no explanation*: the final message is only the answer;
+- *unsupported number*: a number with three or more decimals occurs in nothing the model
+  was shown. Checked in code, with every run;
+- *explains noise*: the report presents a finding about a channel that the task
+  generates as noise. This needs a model to read the text, so it is a separate step:
+
+```bash
+uv run --env-file .env tessa-eval judge openrouter:nvidia/nemotron-3-ultra-550b-a55b
+```
+
+The judge only quotes sentences. The task says which channels are noise, and a quote that
+is not in the report is discarded. Against labels made by hand, Nemotron 3 Ultra was right
+on 26 of 28 reports (it cost about 0.2 cents per report). It misses stories that are
+hidden in a table, so the count is rather too low than too high. It says nothing about
+false statements on the channels that do matter.
 
 **The agent starts from a first analysis.** The setup leaves little to decide and
 would cost a model about 6 turns, so it is run beforehand and the results go into

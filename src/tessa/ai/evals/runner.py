@@ -22,13 +22,15 @@ from typing import Any, Callable
 
 from tessa.ai import tracing
 from tessa.ai.background import BACKGROUND_ENV
+from tessa.ai.evals.claims import MIN_REPORT, false_explanations
 from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
 from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
+from tessa.ai.loop import TURNS_LEFT
 from tessa.ai.prompts import system_prompt
 from tessa.ai.schemas import tool_schemas
 from tessa.analysis import holdout_test
 
-__all__ = ["main", "report", "run", "score"]
+__all__ = ["judge", "main", "report", "run", "score"]
 
 DEFAULT_OUT = Path("outputs/evals/results.jsonl")
 # The setup takes a model about 6 turns, so both leave the same room for the rest.
@@ -92,8 +94,8 @@ VERDICT = {True: "separable", False: "not separable"}
 
 
 def prompt_version() -> str:
-    """Identifies what the model is told: the system prompt and the tool descriptions."""
-    told = system_prompt() + json.dumps(tool_schemas(), sort_keys=True)
+    """Identifies what the model is told: system prompt, tool descriptions and reminder."""
+    told = system_prompt() + json.dumps(tool_schemas(), sort_keys=True) + TURNS_LEFT
     return hashlib.sha256(told.encode()).hexdigest()[:8]
 
 
@@ -235,6 +237,43 @@ def _line(row: dict[str, Any]) -> str:
     )
 
 
+# ── judging the reports ──────────────────────────────────────────────────────
+
+_RUN = ("contender", "prompt", "task", "seed")
+
+
+def _judged(path: Path) -> dict[tuple, dict[str, Any]]:
+    """What the judge found so far, by run. Kept in a file beside the results."""
+    beside = path.with_suffix(".claims.jsonl")
+    if not beside.exists():
+        return {}
+    rows = [json.loads(line) for line in beside.read_text(encoding="utf-8").splitlines() if line]
+    return {tuple(r[k] for k in _RUN): r for r in rows}
+
+
+def judge(path: Path, spec: str, backend_for: Callable[[str], tuple[Any, int | None]] = _backend):
+    """Have a model look for explanations of noise in the reports that were not judged yet."""
+    backend, _ = backend_for(spec)
+    done = _judged(path)
+    for row in _load(path):
+        run_id = tuple(row.get(k) for k in _RUN)
+        if row["status"] == "api_error" or "report" not in row or run_id in done:
+            continue
+        try:
+            passages = false_explanations(TASKS[row["task"]], row["report"], backend)
+        except Exception as exc:  # the next run of this command tries again
+            print(f"  {row['task']} #{row['seed']}: not judged ({type(exc).__name__}: {exc})"[:200])
+            continue
+        if passages is None:
+            continue
+        found = dict(zip(_RUN, run_id, strict=True)) | {"judge": spec, "passages": passages}
+        with path.with_suffix(".claims.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(found) + "\n")
+        print(f"  {row['task']} #{row['seed']}: {len(passages)} false", flush=True)
+        for passage in passages:
+            print(f"      {passage[:160]}")
+
+
 # ── reporting ────────────────────────────────────────────────────────────────
 
 
@@ -243,8 +282,36 @@ def _table(header: list[str], rows: list[list[str]]) -> str:
     return "\n".join("| " + " | ".join(line) + " |" for line in lines)
 
 
-def report(rows: list[dict[str, Any]]) -> str:
-    """The results as markdown: accuracy and verdicts by task, then effort."""
+def _reports_table(
+    contenders: list[str], scored: list[dict[str, Any]], judged: dict[tuple, dict[str, Any]]
+) -> list[str]:
+    """Whether the reports are true, for the contenders that write any."""
+    lines = []
+    for contender in contenders:
+        runs = [r for r in scored if r["contender"] == contender and "report" in r]
+        if not runs:
+            continue
+        checked = [r["unsupported_numbers"] for r in runs if "unsupported_numbers" in r]
+        verdicts = [judged[k] for r in runs if (k := tuple(r.get(x) for x in _RUN)) in judged]
+        lines.append(
+            [
+                contender,
+                str(len(runs)),
+                str(sum(len(r["report"]) < MIN_REPORT for r in runs)),
+                f"{sum(map(bool, checked))}/{len(checked)}" if checked else "–",
+                f"{sum(bool(v['passages']) for v in verdicts)}/{len(verdicts)}"
+                if verdicts
+                else "–",
+            ]
+        )
+    if not lines:
+        return []
+    header = ["contender", "reports", "no explanation", "unsupported number", "explains noise"]
+    return ["What the reports say", _table(header, lines)]
+
+
+def report(rows: list[dict[str, Any]], judged: dict[tuple, dict[str, Any]] | None = None) -> str:
+    """The results as markdown: accuracy and verdicts by task, then claims and effort."""
     contenders = list(dict.fromkeys(r["contender"] for r in rows))
     tasks = [t for t in TASKS if any(r["task"] == t for r in rows)]
     scored = [r for r in rows if r["status"] != "api_error"]
@@ -288,6 +355,7 @@ def report(rows: list[dict[str, Any]]) -> str:
         [
             "Balanced accuracy on hidden assets (0.5 is guessing) [lowest–highest] · right verdicts",
             _table(["contender", *tasks], [[c, *(cell(c, t) for t in tasks)] for c in contenders]),
+            *_reports_table(contenders, scored, judged or {}),
             "Effort, averaged over scored runs",
             _table(
                 ["contender", "runs", "API failures", "no answer", "used a leak"]
@@ -331,8 +399,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Start no model run that could exceed this many requests in total",
     )
     running.add_argument("--trace", action="store_true", help="Send runs and scores to Langfuse")
+    judging = commands.add_parser(
+        "judge", help="Let a model look for false explanations in the reports"
+    )
+    judging.add_argument("judge", help="The model to ask, as provider[:model]")
     reporting = commands.add_parser("report", help="Print the results so far as markdown")
-    for command in (running, reporting):
+    for command in (running, judging, reporting):
         command.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args(argv)
 
@@ -355,8 +427,14 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:  # a missing key or package, with its remedy
             print(f"\n{exc}\n", file=sys.stderr)
             return 2
+    if args.command == "judge":
+        try:
+            judge(args.out, args.judge)
+        except RuntimeError as exc:
+            print(f"\n{exc}\n", file=sys.stderr)
+            return 2
     rows = _load(args.out)
-    print("\n" + report(rows) if rows else f"No results in {args.out} yet.")
+    print("\n" + report(rows, _judged(args.out)) if rows else f"No results in {args.out} yet.")
     return 0
 
 

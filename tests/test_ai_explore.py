@@ -48,9 +48,16 @@ def test_profile_shows_what_the_order_of_the_samples_hides(opened):
     found = tools.profile_channels(opened("ordering"))
     assert found["rows"][0]["channel"] == "vibration"
     assert found["rows"][0]["best_statistic"] == "smoothness"
-    assert found["rows"][0]["best_auc"] == 1.0
+    assert found["rows"][0]["best_auc"] == 1.0 and found["rows"][0]["differs"]
     by_class = found["rows"][0]["by_class"]
     assert by_class["normal"]["smoothness"] > 0.9 and abs(by_class["fault"]["smoothness"]) < 0.2
+
+
+@pytest.mark.parametrize("task", ["efficiency", "null"])
+def test_profile_marks_differences_that_are_only_chance(opened, task):
+    rows = tools.profile_channels(opened(task))["rows"]
+    assert rows[0]["best_auc"] > 0.6  # the largest of many always looks like something
+    assert not any(r["differs"] for r in rows)
 
 
 def test_profile_tells_how_the_data_is_sampled(opened):
@@ -193,6 +200,29 @@ def test_relate_finds_which_channel_moves_first(opened):
     # Normally the flow follows the valve by 7 samples.
     assert best["by_class"]["normal"]["peak_lag"] == 7
     assert best["by_class"]["fault"]["peak_lag"] == -7
+    assert best["differs"]
+
+
+def test_relate_does_not_report_a_lag_between_unrelated_channels(opened):
+    """Agents explained those lags: "temperature leads the current in faults"."""
+    found = tools.relate_channels(opened("ratio"))
+    (only,) = found["rows"]
+    assert (only["channel_a"], only["channel_b"]) == ("load", "motor_current")
+    assert not only["differs"]  # related in the same way in both classes
+    assert set(found["not_related"]) == {"load ~ temperature", "motor_current ~ temperature"}
+
+
+def test_relate_tells_when_only_one_class_has_a_relation(tmp_path):
+    rng = np.random.default_rng(0)
+
+    def event(fault):
+        a, other = rng.normal(size=200), rng.normal(size=200)
+        return ("fault" if fault else "ok", {"a": a, "b": other if fault else a + 0.1 * other})
+
+    events = {a: [event(i % 2) for i in range(10)] for a in ("A1", "A2")}
+    (row,) = tools.relate_channels(_write(tmp_path / "data", events))["rows"]
+    assert row["differs"] and row["by_class"]["fault"] == "not related"
+    assert row["by_class"]["ok"]["peak_lag"] == 0
 
 
 # ── search_features ──────────────────────────────────────────────────────────

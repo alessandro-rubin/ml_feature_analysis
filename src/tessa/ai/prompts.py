@@ -104,6 +104,8 @@ Refer to the column as `c`:
 - You are selecting features by measuring them on the same data. That makes any
   gain optimistic. Say so. Only confirm_on_holdout tests genuinely unseen assets.
 - Report a feature that failed as readily as one that worked.
+- Explain only what the evidence shows to differ. A physical story for a difference
+  that is within chance is an invention, however plausible it sounds.
 - If the classes are simply not separable, say that. It is a valid answer and a
   more useful one than a fabricated ranking.
 """
@@ -127,7 +129,8 @@ _OPERATING = """\
   refuse a table that would explode. Narrow `sources` or `feature_names`.
 - Finish with a written report: what separates the classes, which features you
   invented and why, what the measured evidence was, and what you would check
-  next on held-out data.
+  next on held-out data. It has to be in your last message, also after write_report,
+  which stores tables and figures but no explanation.
 """
 
 

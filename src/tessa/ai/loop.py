@@ -49,6 +49,14 @@ __all__ = [
 MAX_TURNS = 40
 MAX_CONSECUTIVE_FAILURES = 5
 
+# From this many turns before the cap on, every turn's results say how many are left.
+# Agents previewed one feature per turn until the cap and never tested any.
+REMIND_AT = 4
+TURNS_LEFT = (
+    "[Turns left: {left}. An idea that was not tested counts for nothing: test what you "
+    "have with try_features now, then write your report.]"
+)
+
 # Characters per token for budgeting without a tokenizer. Real tokenizers give
 # 3-4 on this JSON-heavy traffic; the low end keeps estimates on the safe side.
 CHARS_PER_TOKEN = 3.0
@@ -387,6 +395,11 @@ def run_loop(
             emit("result", {"name": call.name, "failed": failed, "payload": payload})
             transcript.append({"role": "tool", "name": call.name, "failed": failed})
             results.append((call, payload))
+
+        left = max_turns - turns
+        if 0 < left <= REMIND_AT and results:
+            call, payload = results[-1]
+            results[-1] = (call, f"{payload}\n\n{TURNS_LEFT.format(left=left)}")
 
         # All results from one assistant turn go back in one message.
         backend.append_results(messages, results)

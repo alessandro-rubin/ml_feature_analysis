@@ -600,7 +600,8 @@ def profile_channels(session_id: str, channels: list[str] | None = None) -> dict
     Returns:
         One row per channel, best separating first. `smoothness` is the correlation of
         a sample with the one before (1 is a smooth curve, 0 is noise); `best_auc` runs
-        from 0.5 (no difference between classes) to 1, and 0.6 to 0.7 is common by chance.
+        from 0.5 (no difference between classes) to 1. Where `differs` is false, the
+        differences in the row are no more than chance gives: do not explain them.
     """
     s = _session(session_id)
     events = _need_events(s)
@@ -714,9 +715,11 @@ def relate_channels(session_id: str, channels: list[str] | None = None, max_lag:
         max_lag: How many samples apart to look for the strongest correlation.
 
     Returns:
-        One row per pair, the one that differs most between classes first. `peak_lag` is
-        how many samples channel_b trails channel_a; negative means channel_b moves first.
-        To use a lag of 5 in an expression, write pl.col("a") * pl.col("b").shift(-5).
+        One row per pair that is related, those that differ between classes first, and the
+        names of the pairs that are not related. `peak_lag` is how many samples channel_b
+        trails channel_a; negative means channel_b moves first. Where `differs` is false,
+        the classes are alike as far as these events show. To use a lag of 5 in an
+        expression, write pl.col("a") * pl.col("b").shift(-5).
     """
     s = _session(session_id)
     events = _need_events(s)
@@ -724,8 +727,9 @@ def relate_channels(session_id: str, channels: list[str] | None = None, max_lag:
     if len(names) < 2 or not 0 <= max_lag <= 500:
         raise ToolError("InvalidArgument", "Give at least 2 channels, and a max_lag of 0 to 500.")
     chosen = explore.sample_events(_event_classes(s))
-    rows = explore.relations(events, chosen, s.cfg, names, s.features, max_lag)
-    return _fit({"session_id": session_id, "rows": _short(rows)}, "Ask for fewer channels.")
+    rows, unrelated = explore.relations(events, chosen, s.cfg, names, s.features, max_lag)
+    out = {"session_id": session_id, "rows": _short(rows), "not_related": unrelated}
+    return _fit(out, "Ask for fewer channels.")
 
 
 @tool
