@@ -9,6 +9,10 @@ and threshold ``h`` (both in robust-sigma units). Each threshold crossing
 is reported as a changepoint and the statistic resets, so multiple regime
 changes per series are caught.
 
+The threshold assumes that samples do not depend on each other. Autocorrelated
+series, which most sensor channels are, cross it without any regime change: use
+windows long enough for that to fade, and treat a detection as a place to look.
+
 No external changepoint dependency (ruptures etc.); CUSUM is a few lines,
 fast at 100 channels, and its two knobs are interpretable.
 """
@@ -22,7 +26,10 @@ import numpy as np
 import pandas as pd
 from scipy import stats as sstats
 
-from tessa.analysis.base import AnalysisContext
+from tessa.analysis.base import AnalysisContext, rows_over_time
+
+# A series with fewer values than this says nothing about a change.
+MIN_VALUES = 10
 
 
 def cusum_changepoints(
@@ -47,7 +54,7 @@ def cusum_changepoints(
     """
     x = np.asarray(x, dtype=float)
     valid = np.isfinite(x)
-    if valid.sum() < 10:
+    if valid.sum() < MIN_VALUES:
         return []
     n_base = max(5, int(len(x) * baseline_frac))
     base = x[valid][:n_base]
@@ -94,29 +101,20 @@ class ChangepointDetection:
     threshold: float = 12.0
     baseline_frac: float = 0.25
     min_separation: int = 50
-    channels: list[str] | None = None  # default: all numeric non-id columns
+    channels: list[str] | None = None  # default: all numeric columns but ids and labels
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        df = ctx.filtered().to_pandas()
+        df, asset_col, channels = rows_over_time(ctx, self.channels)
         ts_col = ctx.cfg.timestamp_col
-        if ts_col in df.columns:
-            sort_cols = (["asset_id"] if "asset_id" in df.columns else []) + [ts_col]
-            df = df.sort_values(sort_cols).reset_index(drop=True)
-
-        skip = {ctx.target_col, "event_id", "asset_id", ts_col}
-        channels = self.channels or [
-            c for c in df.select_dtypes(include="number").columns if c not in skip
-        ]
-
-        groups = (
-            [(a, g) for a, g in df.groupby("asset_id", sort=False)]
-            if "asset_id" in df.columns
-            else [(None, df)]
-        )
+        groups = [(None, df)] if asset_col is None else list(df.groupby(asset_col, sort=False))
 
         rows = []
+        too_short = 0
         for asset, g in groups:
             for ch in channels:
+                if np.isfinite(g[ch].to_numpy(dtype=float)).sum() < MIN_VALUES:
+                    too_short += 1
+                    continue
                 for cp in cusum_changepoints(
                     g[ch].to_numpy(),
                     k=self.drift,
@@ -148,6 +146,9 @@ class ChangepointDetection:
         return {
             "table": table,
             "per_channel": per_channel,
+            # No changepoint in a series that was too short to examine is no finding.
+            "n_series": len(groups) * len(channels),
+            "n_series_too_short": too_short,
             "params": {
                 "drift": self.drift,
                 "threshold": self.threshold,

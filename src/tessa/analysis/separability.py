@@ -18,6 +18,10 @@ permutation reproduces the observed score and the p-value degenerates to
 stays the intended one; ``permute_within_assets`` opts into the stricter
 within-asset null when the data can support it.
 
+On a table of windows, labels are shuffled one per event, as they were given.
+Windows of one event are alike whatever its class, so shuffling them one by one
+gives a null that is far too narrow: random labels then pass as separable.
+
 Outputs:
 - observed CV balanced accuracy and the permutation p-value
   ("probability of scoring this well with meaningless labels"),
@@ -41,7 +45,14 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import balanced_accuracy_score, silhouette_score
 from sklearn.preprocessing import StandardScaler
 
-from tessa.analysis.base import AnalysisContext, CVPlan, make_cv, prepare_xy, seeded
+from tessa.analysis.base import (
+    AnalysisContext,
+    CVPlan,
+    PreparedXY,
+    make_cv,
+    prepare_xy,
+    seeded,
+)
 
 
 def _cv_balanced_accuracy(model: Any, X: np.ndarray, y: np.ndarray, plan: CVPlan) -> float:
@@ -54,8 +65,34 @@ def _cv_balanced_accuracy(model: Any, X: np.ndarray, y: np.ndarray, plan: CVPlan
     return float(np.mean(scores)) if scores else float("nan")
 
 
-def _shuffle(y: np.ndarray, groups: np.ndarray | None, rng) -> np.ndarray:
-    """Permute ``y`` globally, or within each group when ``groups`` is given."""
+def _shared_events(prep: PreparedXY) -> np.ndarray | None:
+    """The event of every row when events have several rows, each with one class."""
+    if prep.ids is None or "event_id" not in prep.ids.columns:
+        return None
+    events = prep.ids["event_id"]
+    if events.is_unique:
+        return None
+    if (pd.Series(prep.y).groupby(events.to_numpy()).nunique() > 1).any():
+        warnings.warn(
+            "Some events carry more than one class, so labels are shuffled row by row. "
+            "Rows of one event are not independent: the p-value is too small.",
+            stacklevel=3,
+        )
+        return None
+    return events.to_numpy()
+
+
+def _shuffle(
+    y: np.ndarray, groups: np.ndarray | None, rng, events: np.ndarray | None = None
+) -> np.ndarray:
+    """Permute ``y`` globally, or within each group when ``groups`` is given.
+
+    With ``events``, the rows of one event keep a common label.
+    """
+    if events is not None:
+        _, first, event_of_row = np.unique(events, return_index=True, return_inverse=True)
+        by_event = None if groups is None else groups[first]
+        return _shuffle(y[first], by_event, rng)[event_of_row]
     if groups is None:
         return y[rng.permutation(len(y))]
     idx = np.arange(len(y))
@@ -180,9 +217,12 @@ class SeparabilityTest:
         # them again in each worker only slows the test down.
         model.set_params(n_jobs=1)
         rng = np.random.RandomState(ctx.cfg.random_state)
+        events = _shared_events(prep)
         perm_scores = np.asarray(
             Parallel(n_jobs=-1)(
-                delayed(_cv_balanced_accuracy)(model, X, _shuffle(y, perm_groups, rng), plan)
+                delayed(_cv_balanced_accuracy)(
+                    model, X, _shuffle(y, perm_groups, rng, events), plan
+                )
                 for _ in range(self.n_permutations)
             ),
             dtype=float,

@@ -45,12 +45,62 @@ def test_lagged_relations_with_reference():
     ctx = AnalysisContext(df=_lagged_df(), cfg=Config())
     out = LaggedRelations(reference="cause", max_lag=10).run(ctx)
     table = out["table"]
-    row = table[table["following"] == "effect"].iloc[0]
+    assert len(table) == 2  # only pairs with the reference
+    row = table.iloc[0]
     assert abs(row["correlation_at_best_lag"]) > 0.9
-    assert row["best_lag"] != 0  # the association is lagged, not instant
-    noise_row = table[table["following"] == "noise"].iloc[0]
+    assert (row["leading"], row["following"], row["best_lag"]) == ("cause", "effect", 5)
+    noise_row = table[(table["leading"] == "noise") | (table["following"] == "noise")].iloc[0]
     assert abs(noise_row["correlation_at_best_lag"]) < 0.3
     assert "not causation" in out["note"]
+
+
+def test_the_channel_that_moves_first_is_called_leading_in_either_order():
+    df = _lagged_df().select("timestamp", "effect", "cause")
+    row = LaggedRelations(max_lag=10).run(AnalysisContext(df=df, cfg=Config()))["table"].iloc[0]
+    assert (row["leading"], row["following"], row["best_lag"]) == ("cause", "effect", 5)
+
+
+def _two_assets(n: int = 200) -> pl.DataFrame:
+    """Two unrelated channels that both run 50 higher on the second asset."""
+    rng = np.random.default_rng(0)
+    t0 = datetime(2024, 1, 1)
+    return pl.concat(
+        pl.DataFrame(
+            {
+                "timestamp": [t0 + timedelta(minutes=i) for i in range(n)],
+                "machine": [f"M{level}"] * n,
+                "severity": [level] * n,
+                "x": rng.normal(level, 1, n),
+                "y": rng.normal(level, 1, n),
+            }
+        )
+        for level in (0, 50)
+    )
+
+
+def test_assets_at_different_levels_are_not_a_relation():
+    ctx = AnalysisContext(
+        df=_two_assets(), cfg=Config(asset_col="machine"), label_cols=("severity",)
+    )
+    table = LaggedRelations(max_lag=10).run(ctx)["table"]
+    assert len(table) == 1  # severity is a label, not a channel
+    assert abs(table["correlation_at_best_lag"].iloc[0]) < 0.3
+
+
+def test_lags_beyond_a_third_of_an_event_are_not_tried():
+    """The few pairs left there compare an event's start with its end."""
+    rng = np.random.default_rng(0)
+    df = pl.DataFrame(
+        {
+            "event_id": np.repeat([f"e{i}" for i in range(30)], 12),
+            "timestamp": np.arange(360),
+            "x": rng.normal(size=360),
+            "y": rng.normal(size=360),
+        }
+    )
+    table = LaggedRelations(max_lag=24).run(AnalysisContext(df=df, cfg=Config()))["table"]
+    assert table["best_lag"].iloc[0] < 4
+    assert abs(table["correlation_at_best_lag"].iloc[0]) < 0.3
 
 
 def test_lagged_relations_pair_explosion_guard():

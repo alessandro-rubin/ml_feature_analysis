@@ -107,8 +107,13 @@ class Run:
         return AnalysisResult.from_raw(name, self.ctx.results[name])
 
     def run_all(self, names: list[str] | None = None, **per_analysis_kwargs) -> dict:
-        """Run several analyses (default: every label-compatible one)."""
-        names = names or list(_ANALYSES)
+        """Run several analyses (default: every one the labels allow).
+
+        ``pu_learning`` is only among the defaults when its arguments are given, as in
+        ``run_all(pu_learning={"positive_label": "fault"})``: there is no default for
+        which class is the known one.
+        """
+        names = names or [n for n in _ANALYSES if n != "pu_learning" or n in per_analysis_kwargs]
         analyses = [_ANALYSES[n](**per_analysis_kwargs.get(n, {})) for n in names]
         run_analyses(analyses, self.ctx)
         return {

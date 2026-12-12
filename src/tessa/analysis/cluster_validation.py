@@ -18,6 +18,9 @@ are scores without significance, so we complement them with:
 If the upstream ``clustering`` analysis has been run, this analysis
 reads its KMeans labels via ``ctx.results['clustering']``; otherwise
 it fits a fresh KMeans with ``k = n_classes``.
+
+Without labels only the first two apply: the ARI and V-measure columns are
+NaN, and a fresh KMeans takes the ``k`` that ``ClusterAnalysis`` would pick.
 """
 
 from __future__ import annotations
@@ -36,7 +39,8 @@ from sklearn.metrics import (
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler
 
-from tessa.analysis.base import AnalysisContext, prepare_xy
+from tessa.analysis.base import AnalysisContext, prepare_xy, warn_if_events_repeat
+from tessa.analysis.clustering import ClusterAnalysis
 
 
 def hopkins_statistic(
@@ -129,6 +133,7 @@ def _vmeasure_perm_test(
 class ClusterValidation:
     name: str = "cluster_validation"
     requires: tuple[str, ...] = ()
+    needs_labels: str = "none"
     n_permutations: int = 500
     hopkins_n_samples: int | None = None
 
@@ -138,11 +143,14 @@ class ClusterValidation:
             for name, lab in cached["labels"].items():
                 if name.startswith("KMeans"):
                     return np.asarray(lab)
-        k = max(n_classes, 2)
-        return KMeans(n_clusters=k, random_state=ctx.cfg.random_state, n_init="auto").fit_predict(X)
+        seed = ctx.cfg.random_state
+        k = max(n_classes, 2) if n_classes else ClusterAnalysis()._best_k(X, seed)[0]
+        return KMeans(n_clusters=k, random_state=seed, n_init="auto").fit_predict(X)
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
+        if prep.y is not None:
+            warn_if_events_repeat(prep, "The p-values of ClusterValidation")
         X = StandardScaler().fit_transform(prep.X)
         y = prep.y
         rng = np.random.default_rng(ctx.cfg.random_state)
@@ -158,8 +166,11 @@ class ClusterValidation:
             else float("nan")
         )
 
-        ari_obs, ari_p, ari_null = _ari_perm_test(y, labels, self.n_permutations, rng)
-        v_obs, v_p, v_null = _vmeasure_perm_test(y, labels, self.n_permutations, rng)
+        ari_obs = ari_p = v_obs = v_p = float("nan")
+        ari_null = v_null = np.empty(0)
+        if y is not None:
+            ari_obs, ari_p, ari_null = _ari_perm_test(y, labels, self.n_permutations, rng)
+            v_obs, v_p, v_null = _vmeasure_perm_test(y, labels, self.n_permutations, rng)
 
         summary = pd.DataFrame(
             [

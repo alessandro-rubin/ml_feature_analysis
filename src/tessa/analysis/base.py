@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Callable, Literal, Protocol
+from typing import Any, Callable, Iterable, Literal, Protocol
 
 import numpy as np
 import pandas as pd
@@ -28,6 +28,12 @@ def id_cols_for(cfg: Config) -> tuple[str, ...]:
     the asset instead of learning from the signal.
     """
     return tuple(dict.fromkeys(("event_id", cfg.asset_col, "asset_id")))
+
+
+def asset_column(columns: Iterable[str], cfg: Config) -> str | None:
+    """The column that holds the asset id in a table, or ``None`` without one."""
+    present = set(columns)
+    return next((c for c in id_cols_for(cfg) if c != "event_id" and c in present), None)
 
 
 def seeded(params: dict, cfg: Config) -> dict:
@@ -297,12 +303,49 @@ def asset_groups(prep: PreparedXY, ctx: AnalysisContext) -> np.ndarray | None:
     """
     if prep.ids is None:
         return None
-    for col in id_cols_for(ctx.cfg):
-        if col == "event_id":
-            continue  # one event per row: useless as a grouping key
-        if col in prep.ids.columns:
-            return prep.ids[col].to_numpy()
-    return None
+    col = asset_column(prep.ids.columns, ctx.cfg)
+    return None if col is None else prep.ids[col].to_numpy()
+
+
+def warn_if_events_repeat(prep: PreparedXY, what: str) -> None:
+    """Say that ``what`` is too confident when events have several rows each (windows)."""
+    if prep.ids is not None and "event_id" in prep.ids.columns:
+        n_events, n_rows = prep.ids["event_id"].nunique(), len(prep.ids)
+        if n_events < n_rows:
+            warnings.warn(
+                f"{what} count {n_rows} rows as independent, but they come from {n_events} "
+                "events: they look far more certain than they are. Use one row per event; "
+                "SeparabilityTest takes windows into account.",
+                stacklevel=3,
+            )
+
+
+def rows_over_time(
+    ctx: AnalysisContext, channels: list[str] | None = None
+) -> tuple[pd.DataFrame, str | None, list[str]]:
+    """The table in time order, its asset column and its channels.
+
+    For the analyses that follow channels over time, which take rows over time
+    (samples or windows) rather than one row per event. Ids and label columns are
+    never channels, whatever their dtype. Without a timestamp column the rows are
+    taken in the order they come, with a warning.
+    """
+    df = ctx.filtered().to_pandas()
+    ts_col = ctx.cfg.timestamp_col
+    asset_col = asset_column(df.columns, ctx.cfg)
+    if ts_col in df.columns:
+        by = [c for c in (asset_col, ts_col) if c is not None]
+        df = df.sort_values(by).reset_index(drop=True)
+    else:
+        warnings.warn(
+            f"No {ts_col!r} column: the rows are taken to be in time order. A table "
+            "with one row per event has no time axis; use samples or windows.",
+            stacklevel=3,
+        )
+    if channels is None:
+        skip = {ctx.target_col, ts_col, *id_cols_for(ctx.cfg), *ctx.label_cols}
+        channels = [c for c in df.select_dtypes(include="number").columns if c not in skip]
+    return df, asset_col, channels
 
 
 @dataclass(frozen=True)
@@ -405,7 +448,7 @@ class Analysis(Protocol):
     requires: tuple[str, ...]
     # "full"  — needs a class label on every analysed row (default),
     # "partial" — works with sparse labels (semi-supervised),
-    # "none" — fully unsupervised.
+    # "none" — runs without labels (and may compare with them when there are some).
     needs_labels: str
 
     def run(self, ctx: AnalysisContext) -> Any: ...

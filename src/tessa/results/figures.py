@@ -482,7 +482,10 @@ def _clustering_metrics(res: AnalysisResult) -> list[Figure]:
     ax.set_ylabel("score")
     ax.yaxis.grid(True)
     ax.axhline(0, color=stat_plots.AXIS, lw=0.8)
-    ax.set_title("Clustering vs. true classes — agreement & quality")
+    compared = "ARI" in wanted
+    ax.set_title(
+        "Clustering vs. true classes — agreement & quality" if compared else "Cluster quality"
+    )
     ax.legend(ncol=len(wanted))
     fig.tight_layout()
     return [fig]
@@ -490,8 +493,11 @@ def _clustering_metrics(res: AnalysisResult) -> list[Figure]:
 
 def _clustering_embedding_data(
     res: AnalysisResult,
-) -> tuple[str, np.ndarray, np.ndarray, dict[str, np.ndarray]] | None:
-    """(reduction_name, coords[N,2], true_class[N], {algo: labels[N]}) — live or stored."""
+) -> tuple[str, np.ndarray, np.ndarray | None, dict[str, np.ndarray]] | None:
+    """(reduction_name, coords[N,2], true_class[N], {algo: labels[N]}) — live or stored.
+
+    ``true_class`` is ``None`` for a run without labels.
+    """
     # Live: reductions/labels survive in objects, y_true in arrays.
     reductions = res.objects.get("reductions")
     labels = res.objects.get("labels")
@@ -509,7 +515,7 @@ def _clustering_embedding_data(
         red = "UMAP" if (pdf["reduction"] == "UMAP").any() else pdf["reduction"].iloc[0]
         sub = pdf[pdf["reduction"] == red]
         coords = sub[["dim1", "dim2"]].to_numpy(dtype=float)
-        true_cls = sub["true_class"].to_numpy()
+        true_cls = sub["true_class"].to_numpy() if "true_class" in sub.columns else None
         algo_cols = [c for c in sub.columns if c.startswith("cluster::")]
         labels = {c.split("::", 1)[1]: sub[c].to_numpy() for c in algo_cols}
         return str(red), coords, true_cls, labels
@@ -650,13 +656,19 @@ def _b_changepoint(res: AnalysisResult) -> list[Figure]:
     return [fig] if fig is not None else []
 
 
+def _lag_label(leading: str, following: str, lag: int) -> str:
+    if lag < 0:  # runs saved before 0.5 kept the order of the pair, with a signed lag
+        leading, following, lag = following, leading, -lag
+    return f"{leading} → {following} (+{lag})" if lag else f"{leading} ~ {following}"
+
+
 def _b_lagged_relations(res: AnalysisResult) -> list[Figure]:
     if "table" not in res.frames:
         return []
     pdf = _pdf(res.frames["table"])
     if pdf.empty or "correlation_at_best_lag" not in pdf.columns:
         return []
-    lbl = (pdf["leading"].astype(str) + " → " + pdf["following"].astype(str)).to_numpy()
+    lbl = np.array([_lag_label(*r) for r in pdf[["leading", "following", "best_lag"]].to_numpy()])
     vals = pdf["correlation_at_best_lag"].to_numpy(dtype=float)
     order = np.argsort(np.abs(vals))[::-1][:12][::-1]
     fig, ax = plt.subplots(figsize=(7.5, max(2.5, 0.34 * len(order) + 1)))
@@ -665,7 +677,7 @@ def _b_lagged_relations(res: AnalysisResult) -> list[Figure]:
     ax.barh(lbl[order], vals[order], height=0.7, color=colors, edgecolor="white", linewidth=1)
     ax.axvline(0, color=stat_plots.AXIS, lw=0.8)
     ax.xaxis.grid(True)
-    ax.set_xlabel("correlation at best lag  (blue = positive, red = negative)")
+    ax.set_xlabel("correlation at best lag  (+n: n rows later; blue = positive, red = negative)")
     ax.set_title("Strongest lagged associations (exploratory)")
     fig.tight_layout()
     return [fig]
@@ -910,7 +922,11 @@ def figures_for_run(
     results: dict[str, AnalysisResult | Any], *, max_figures: int = 8
 ) -> dict[str, list[TitledFigure]]:
     """Map ``{analysis_name: [(title, Figure), ...]}`` for a whole run."""
-    return {name: figures_for_result(res, max_figures=max_figures) for name, res in results.items()}
+    wrapped = {
+        name: res if isinstance(res, AnalysisResult) else AnalysisResult.from_raw(name, res)
+        for name, res in results.items()
+    }
+    return {name: figures_for_result(res, max_figures=max_figures) for name, res in wrapped.items()}
 
 
 def headline_metrics(results: dict[str, AnalysisResult | Any]) -> list[dict[str, Any]]:

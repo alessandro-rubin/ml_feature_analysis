@@ -131,6 +131,37 @@ def test_changepoint_analysis_per_asset():
     assert not (table["asset_id"] == "A2").any()  # no false alarm on A2
 
 
+def test_changepoint_follows_each_asset_whatever_its_column_is_called():
+    """Pooled, the second asset's level looked like the first one's normal scatter."""
+    rng = np.random.default_rng(1)
+    t0 = datetime(2024, 1, 1)
+    shifted = np.concatenate([rng.normal(50, 1, 200), rng.normal(56, 1, 200)])
+    frames = [
+        pl.DataFrame(
+            {
+                "timestamp": [t0 + timedelta(minutes=i) for i in range(len(values))],
+                "machine": [name] * len(values),
+                "severity": [1.0] * (len(values) // 2) + [9.0] * (len(values) - len(values) // 2),
+                "temp": values,
+            }
+        )
+        for name, values in (("M1", rng.normal(0, 1, 400)), ("M2", shifted), ("M3", [1.0] * 5))
+    ]
+    ctx = AnalysisContext(
+        df=pl.concat(frames), cfg=Config(asset_col="machine"), label_cols=("severity",)
+    )
+    out = ChangepointDetection().run(ctx)
+    assert set(out["table"]["asset_id"]) == {"M2"}
+    assert set(out["table"]["channel"]) == {"temp"}  # severity is a label, not a channel
+    assert (out["n_series"], out["n_series_too_short"]) == (3, 1)
+
+
+def test_a_table_without_time_warns():
+    ctx = AnalysisContext(df=pl.DataFrame({"temp": np.arange(20.0)}), cfg=Config())
+    with pytest.warns(UserWarning, match="no time axis"):
+        ChangepointDetection().run(ctx)
+
+
 # ── correlation structure ───────────────────────────────────────────────────
 
 

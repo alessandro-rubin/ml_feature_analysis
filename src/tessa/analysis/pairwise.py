@@ -29,7 +29,7 @@ import pandas as pd
 from scipy.stats import brunnermunzel, ks_2samp, mannwhitneyu, ttest_ind, wasserstein_distance
 from sklearn.metrics import roc_auc_score
 
-from tessa.analysis.base import AnalysisContext, prepare_xy
+from tessa.analysis.base import AnalysisContext, prepare_xy, warn_if_events_repeat
 from tessa.analysis.effect_sizes import (
     bootstrap_ci,
     cliffs_delta,
@@ -224,6 +224,7 @@ class PairwiseSeparability:
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
+        warn_if_events_repeat(prep, "The p-values of PairwiseSeparability")
         X = prep.X.values
         y_str = np.array(prep.class_names)[prep.y]
 

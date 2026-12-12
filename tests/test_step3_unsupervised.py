@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import warnings
+
+import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 import pytest
@@ -9,12 +12,18 @@ import pytest
 from tessa.analysis import (
     AnalysisContext,
     AnomalyDetection,
+    DistributionAnalysis,
     FeatureImportance,
+    PairwiseSeparability,
     SeparabilityTest,
     prepare_xy,
     run_analyses,
 )
+from tessa.analysis.separability import _shuffle
 from tessa.config import Config
+from tessa.results import ResultStore
+from tessa.results.figures import figures_for_run
+from tessa.run import _ANALYSES, Run
 
 
 def _unlabeled_df(n: int = 200, n_outliers: int = 8, seed: int = 0) -> pl.DataFrame:
@@ -149,3 +158,103 @@ def test_random_labels_are_not_separable():
     s = out["summary"].iloc[0]
     assert s["perm_p_value"] > 0.05
     assert s["verdict"] == "not separable"
+
+
+# ── clustering without labels ───────────────────────────────────────────────
+
+
+@pytest.fixture
+def two_groups() -> pl.DataFrame:
+    rng = np.random.default_rng(0)
+    level = np.repeat([0.0, 8.0], 40)
+    return pl.DataFrame({f"f{i}": rng.normal(level, 1) for i in range(4)})
+
+
+def test_clustering_runs_without_labels(two_groups, tmp_path):
+    run = Run(two_groups)
+    clusters = run.clustering()
+    assert clusters.scalars["best_k"] == 2
+    assert "ARI" not in clusters.frames["metrics"] and "y_true" not in clusters.arrays
+    assert "true_class" not in clusters.frames["embedding"]
+    summary = run.cluster_validation().frames["summary"].iloc[0]
+    assert summary["hopkins"] > 0.6 and np.isnan(summary["ari"])
+
+    run.save(tmp_path, name="r")
+    for results in (run.ctx.results, ResultStore(tmp_path).load_run("r")):
+        titles = [t for t, _ in figures_for_run(results)["clustering"]]
+        assert any("embedding" in t for t in titles) and "Cluster quality" in titles
+        assert not any("class" in t for t in titles)
+    plt.close("all")
+
+
+def test_cluster_validation_alone_picks_k_without_labels(two_groups):
+    labels = Run(two_groups).cluster_validation().arrays["labels_used"]
+    assert len(set(labels)) == 2
+
+
+def test_every_analysis_runs_exactly_when_it_says_it_can(two_groups):
+    """What needs_labels promises is what the README, the runner and the agent rely on."""
+    df = two_groups.with_columns(timestamp=pl.int_range(pl.len()))
+    can = {n for n, cls in _ANALYSES.items() if getattr(cls, "needs_labels", "full") == "none"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert set(Run(df).run_all()) == can
+    assert {"anomaly", "clustering", "changepoint", "correlation_structure"} <= can
+
+
+def test_run_all_does_not_need_a_positive_class(two_groups):
+    labelled = two_groups.with_columns(pl.Series("class", ["a"] * 40 + ["b"] * 40))
+    names = ["pu_learning", "anomaly"]
+    run = Run(labelled, target_col="class")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("tessa.run._ANALYSES", {n: _ANALYSES[n] for n in names})
+        assert set(run.run_all()) == {"anomaly"}
+        assert set(run.run_all(pu_learning={"positive_label": "a"})) == set(names)
+
+
+# ── tables of windows ───────────────────────────────────────────────────────
+
+
+def _random_labels(seed: int, windows: int) -> AnalysisContext:
+    """Events that differ from each other, with classes that mean nothing."""
+    rng = np.random.default_rng(seed)
+    events = [(a, e, rng.normal(size=3)) for a in range(6) for e in range(4)]
+    rows = [
+        {"event_id": f"{a}_{e}", "asset_id": f"T{a}", "class": "ab"[e % 2]}
+        | {f"f{i}": level[i] + 0.2 * rng.normal() for i in range(3)}
+        for a, e, level in events
+        for _ in range(windows)
+    ]
+    return AnalysisContext(df=pl.DataFrame(rows), cfg=Config(random_state=0), target_col="class")
+
+
+def test_windows_of_one_event_do_not_make_random_labels_separable():
+    """Shuffled row by row, most of these came out as separable."""
+    params = dict(n_estimators=10, n_jobs=1, random_state=None)
+    test = SeparabilityTest(n_permutations=30, rf_params=params)
+    verdicts = [
+        test.run(_random_labels(seed, windows=12))["summary"]["verdict"].iloc[0]
+        for seed in range(8)
+    ]
+    assert verdicts.count("separable") <= 2
+
+
+def test_shuffling_keeps_one_label_per_event():
+    y = np.repeat([0, 1, 0, 1], 3)
+    events, assets = np.repeat(["e2", "e1", "e4", "e3"], 3), np.repeat(["A", "A", "B", "B"], 3)
+    rng = np.random.RandomState(0)
+    for groups in (None, assets):
+        for _ in range(10):
+            shuffled = _shuffle(y, groups, rng, events).reshape(4, 3)
+            assert (shuffled == shuffled[:, :1]).all() and shuffled[:, 0].sum() == 2
+            if groups is not None:
+                assert shuffled[:2, 0].sum() == 1
+
+
+@pytest.mark.parametrize("analysis", [DistributionAnalysis(), PairwiseSeparability()])
+def test_p_values_that_count_rows_warn_about_windows(analysis):
+    with pytest.warns(UserWarning, match="24 events"):
+        analysis.run(_random_labels(0, windows=3))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        analysis.run(_random_labels(0, windows=1))

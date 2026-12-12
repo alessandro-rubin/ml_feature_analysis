@@ -9,6 +9,7 @@ several independent angles.
 
 ## Contents
 - [When to reach for what](#when-to-reach-for-what)
+- [One row per event](#one-row-per-event)
 - [Multiple-testing correction](#multiple-testing-correction)
 - [Effect sizes and distribution distances](#effect-sizes-and-distribution-distances)
 - [DistributionAnalysis — group differences across all classes](#distributionanalysis)
@@ -28,6 +29,16 @@ several independent angles.
 | Is the classifier really above chance? | `CrossValidatedClassifier` (acc) | MCC, balanced accuracy, ROC-AUC, Brier, ECE |
 | Are the "important" features stable? | `FeatureImportance` (composite) | `ImportanceStability` (bootstrap CI + top-k fraction + method agreement) |
 | Do clusters reflect the class labels? | `ClusterAnalysis` (ARI) | `ClusterValidation` (Hopkins + ARI/V-measure permutation p) |
+
+## One row per event
+
+The per-feature p-values (`DistributionAnalysis`, `PairwiseSeparability`), the
+permutation p-values of `ClusterValidation` and the intervals of `ImportanceStability`
+treat every row as an independent observation. Windows of one event are not: on
+random labels with 24 windows per event, 39 of 40 datasets had a "significant" feature
+after BH-FDR. These analyses therefore warn on such a table; give them one row per event.
+`SeparabilityTest` and `holdout_test` shuffle one label per event and can be used on
+windows.
 
 ## Multiple-testing correction
 
@@ -288,7 +299,7 @@ Fields in the one-row summary:
 |---|---|
 | `hopkins` | cluster-tendency. ≈0.5 = uniform (no structure), ≈1 = highly clustered, ≈0 = regular lattice |
 | `calinski_harabasz` | between/within dispersion ratio — third internal validity score |
-| `ari` | adjusted Rand index against the true class labels |
+| `ari` | adjusted Rand index against the true class labels (NaN without labels, like the rows below) |
 | `ari_perm_p` | permutation p — fraction of label shuffles with |ARI| ≥ observed |
 | `v_measure`, `v_measure_perm_p` | same for V-measure |
 

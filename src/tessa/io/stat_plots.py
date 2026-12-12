@@ -917,12 +917,12 @@ def cluster_class_heatmap_panel(
 @_themed
 def embedding_scatter(
     coords: np.ndarray,
-    true_classes: np.ndarray,
+    true_classes: np.ndarray | None,
     cluster_labels: np.ndarray | None = None,
     reduction_name: str = "PCA",
     cluster_name: str = "clusters",
 ) -> plt.Figure:
-    """2-D embedding coloured by true class, and by cluster when labels are given.
+    """2-D embedding coloured by true class and by cluster, whichever are given.
 
     Classes take :func:`class_colors`; clusters take the palette from its far
     end, so a cluster never wears a class's colour. Every category also gets
@@ -930,7 +930,9 @@ def embedding_scatter(
     several categories overlap. Noise (``-1``) is grey.
     """
     coords = np.asarray(coords, dtype=float)
-    panels = [(np.asarray(true_classes).astype(str), "true class", class_colors)]
+    panels = []
+    if true_classes is not None:
+        panels.append((np.asarray(true_classes).astype(str), "true class", class_colors))
     if cluster_labels is not None:
         panels.append((np.asarray(cluster_labels), cluster_name, _cluster_colors))
     fig, axes = plt.subplots(1, len(panels), figsize=(6 * len(panels), 5), squeeze=False)

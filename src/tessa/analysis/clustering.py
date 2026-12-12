@@ -1,4 +1,8 @@
-"""Clustering analysis: KMeans, DBSCAN, HDBSCAN + PCA / UMAP."""
+"""Clustering analysis: KMeans, DBSCAN, HDBSCAN + PCA / UMAP.
+
+Labels are not needed. With a ``target_col``, the clusters are also compared with
+the classes (ARI, NMI, V-measure), over the rows that have one.
+"""
 
 from __future__ import annotations
 
@@ -43,6 +47,7 @@ except ImportError:
 class ClusterAnalysis:
     name: str = "clustering"
     requires: tuple[str, ...] = ()
+    needs_labels: str = "none"
     k_range: tuple[int, int] = (2, 10)
     dbscan_neighbors: int = 5
     hdbscan_min_samples: int = 5
@@ -95,31 +100,33 @@ class ClusterAnalysis:
             ).fit_transform(X)
         return red
 
-    def _alignment(self, all_labels: dict, y: np.ndarray, X: np.ndarray) -> pd.DataFrame:
+    def _metrics(self, all_labels: dict, y: np.ndarray | None, X: np.ndarray) -> pd.DataFrame:
         rows = []
         for name, lab in all_labels.items():
             m = lab != -1
             if m.sum() < 2 or len(set(lab[m])) < 2:
                 continue
-            h, c, v = homogeneity_completeness_v_measure(y[m], lab[m])
-            rows.append(
-                {
-                    "Algorithm": name,
-                    "Clusters": len(set(lab) - {-1}),
-                    "Noise pts": int((lab == -1).sum()),
-                    "Silhouette": silhouette_score(X[m], lab[m]),
-                    "Davies-Bouldin": davies_bouldin_score(X[m], lab[m]),
+            row = {
+                "Algorithm": name,
+                "Clusters": len(set(lab) - {-1}),
+                "Noise pts": int((lab == -1).sum()),
+                "Silhouette": silhouette_score(X[m], lab[m]),
+                "Davies-Bouldin": davies_bouldin_score(X[m], lab[m]),
+            }
+            if y is not None:
+                h, c, v = homogeneity_completeness_v_measure(y[m], lab[m])
+                row |= {
                     "ARI": adjusted_rand_score(y[m], lab[m]),
                     "NMI": normalized_mutual_info_score(y[m], lab[m]),
                     "Homogeneity": h,
                     "Completeness": c,
                     "V-measure": v,
                 }
-            )
+            rows.append(row)
         return pd.DataFrame(rows).set_index("Algorithm") if rows else pd.DataFrame()
 
     def _embedding_frame(
-        self, reductions: dict, all_labels: dict, y: np.ndarray, class_names: list[str]
+        self, reductions: dict, all_labels: dict, y: np.ndarray | None, class_names: list[str]
     ) -> pd.DataFrame:
         """Long-form 2-D embedding for plotting from a *reloaded* run.
 
@@ -127,15 +134,16 @@ class ClusterAnalysis:
         not DataFrames/arrays), so the scatter and cluster-vs-class heatmap
         would be unavailable in the dashboard. Flattening them into one
         frame — one block of rows per reduction, every algorithm's cluster
-        ids as columns, the true class alongside — makes both survivable.
+        ids as columns, the true class (if known) alongside — makes both survivable.
         """
-        true_cls = np.asarray(class_names)[y]
+        true_cls = None if y is None else np.asarray(class_names)[y]
         blocks = []
         for name, coords in reductions.items():
             block = pd.DataFrame({"reduction": name, "dim1": coords[:, 0], "dim2": coords[:, 1]})
             for algo, lab in all_labels.items():
                 block[f"cluster::{algo}"] = lab
-            block["true_class"] = true_cls
+            if true_cls is not None:
+                block["true_class"] = true_cls
             blocks.append(block)
         return pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame()
 
@@ -148,9 +156,9 @@ class ClusterAnalysis:
         best_k, inertias, sils = self._best_k(X, ctx.cfg.random_state)
         all_labels = self._fit_all(X, best_k, ctx.cfg.random_state)
         reductions = self._reduce(X, ctx.cfg.random_state)
-        metrics = self._alignment(all_labels, y, X)
+        metrics = self._metrics(all_labels, y, X)
 
-        return {
+        out = {
             "best_k": best_k,
             "k_values": ks,
             "k_inertias": inertias,
@@ -159,10 +167,12 @@ class ClusterAnalysis:
             "reductions": reductions,
             "metrics": metrics,
             "class_names": prep.class_names,
-            # encoded true labels aligned row-for-row with every array in
-            # `labels` / `reductions` (post null-drop, same order as prepare_xy).
-            "y_true": y,
             # serializable flattening of reductions+labels (dicts the store
             # drops) so the dashboard can plot scatter / heatmap from disk.
             "embedding": self._embedding_frame(reductions, all_labels, y, prep.class_names),
         }
+        if y is not None:
+            # encoded true labels aligned row-for-row with every array in
+            # `labels` / `reductions` (post null-drop, same order as prepare_xy).
+            out["y_true"] = y
+        return out

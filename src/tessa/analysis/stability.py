@@ -29,7 +29,7 @@ import pandas as pd
 from scipy.stats import spearmanr
 from sklearn.ensemble import RandomForestClassifier
 
-from tessa.analysis.base import AnalysisContext, prepare_xy
+from tessa.analysis.base import AnalysisContext, prepare_xy, warn_if_events_repeat
 
 
 @dataclass
@@ -95,6 +95,7 @@ class ImportanceStability:
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
+        warn_if_events_repeat(prep, "The intervals of ImportanceStability")
         X = prep.X.values
         y = prep.y
         rng = np.random.default_rng(ctx.cfg.random_state)

@@ -5,8 +5,9 @@ not proven causation, and their outputs say so explicitly.
 
 - `LaggedRelations` — cross-correlation over a lag grid between a
   ``reference`` channel and every other channel (or all pairs when no
-  reference is given). A channel that correlates with the reference best
-  at a *positive* lag leads it — a candidate early-warning signal.
+  reference is given), within each event or asset. The channel that moves
+  first is named as ``leading``: one that leads the reference is a candidate
+  early-warning signal.
 - `MutualInfoNetwork` — pairwise mutual information between features,
   catching nonlinear/monotone dependences Spearman misses. O(p²) MI
   estimates, so features are capped (top-variance) by default.
@@ -22,22 +23,59 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_selection import mutual_info_regression
 
-from tessa.analysis.base import AnalysisContext, prepare_xy
+from tessa.analysis.base import AnalysisContext, prepare_xy, rows_over_time
 
 
 def lagged_correlations(x: np.ndarray, y: np.ndarray, max_lag: int) -> pd.DataFrame:
     """Pearson correlation of ``x[t]`` vs ``y[t+lag]`` for each lag.
 
     Positive lag = x leads y. Rows with non-finite values are dropped
-    pairwise per lag.
+    pairwise per lag. NaN for lags of a third of the length or more.
     """
-    rows = []
-    n = len(x)
+    return _correlate(x, y, _lagged_rows([np.arange(len(x))], max_lag))
+
+
+LaggedRows = list[tuple[int, np.ndarray, np.ndarray]]
+
+
+def _lagged_rows(series: list[np.ndarray], max_lag: int) -> LaggedRows:
+    """``(lag, rows of x, rows of y)`` per lag, pairing rows within a series only.
+
+    ``series`` holds the row numbers of each separate series, in time order. A series
+    has no say on lags of a third of its length or more: the few pairs left there
+    compare its start with its end, which correlates by itself.
+    """
+    out = []
     for lag in range(-max_lag, max_lag + 1):
-        if lag >= 0:
-            a, b = x[: n - lag or None], y[lag:]
-        else:
-            a, b = x[-lag:], y[: n + lag]
+        long_enough = [rows for rows in series if len(rows) > 3 * abs(lag)]
+        early = [rows[: len(rows) - abs(lag)] for rows in long_enough]
+        late = [rows[abs(lag) :] for rows in long_enough]
+        x_rows, y_rows = (early, late) if lag >= 0 else (late, early)
+        none = [np.empty(0, dtype=int)]
+        out.append((lag, np.concatenate(x_rows or none), np.concatenate(y_rows or none)))
+    return out
+
+
+def _without_level(values: np.ndarray, series: list[np.ndarray]) -> np.ndarray:
+    """``values`` with each series' own mean taken off.
+
+    Assets run at different levels. Pooled as they are, any two channels that are
+    both higher on one asset correlate, at every lag.
+    """
+    out = np.asarray(values, dtype=float).copy()
+    for rows in series:
+        own = out[rows]
+        known = own[np.isfinite(own)]
+        if len(known):
+            # A constant is exactly zero then, not a rounding error that correlates.
+            out[rows] = own - known.mean() if np.ptp(known) > 0 else own - own
+    return out
+
+
+def _correlate(x: np.ndarray, y: np.ndarray, lagged: LaggedRows) -> pd.DataFrame:
+    rows = []
+    for lag, x_rows, y_rows in lagged:
+        a, b = x[x_rows], y[y_rows]
         m = np.isfinite(a) & np.isfinite(b)
         if m.sum() < 10 or np.std(a[m]) == 0 or np.std(b[m]) == 0:
             corr = float("nan")
@@ -49,6 +87,14 @@ def lagged_correlations(x: np.ndarray, y: np.ndarray, max_lag: int) -> pd.DataFr
 
 @dataclass
 class LaggedRelations:
+    """Strongest lagged correlation per pair of channels.
+
+    One row per pair: ``following`` trails ``leading`` by ``best_lag`` rows (with a
+    ``best_lag`` of 0, neither leads). Rows are paired within an event, or within an
+    asset for a table without ``event_id``, and differences in level between those do
+    not count as correlation.
+    """
+
     name: str = "lagged_relations"
     requires: tuple[str, ...] = ()
     needs_labels: str = "none"
@@ -58,16 +104,7 @@ class LaggedRelations:
     channels: list[str] | None = None
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        df = ctx.filtered().to_pandas()
-        ts_col = ctx.cfg.timestamp_col
-        if ts_col in df.columns:
-            sort_cols = (["asset_id"] if "asset_id" in df.columns else []) + [ts_col]
-            df = df.sort_values(sort_cols).reset_index(drop=True)
-
-        skip = {ctx.target_col, "event_id", "asset_id", ts_col}
-        channels = self.channels or [
-            c for c in df.select_dtypes(include="number").columns if c not in skip
-        ]
+        df, asset_col, channels = rows_over_time(ctx, self.channels)
         if self.reference is not None and self.reference not in channels:
             raise ValueError(f"reference {self.reference!r} not a numeric channel")
         if len(channels) > self.max_channels and self.reference is None:
@@ -83,20 +120,30 @@ class LaggedRelations:
             else list(combinations(channels, 2))
         )
 
+        # Time runs on within an event, or within an asset, but not from one to the next.
+        key = "event_id" if "event_id" in df.columns else asset_col
+        series = (
+            [np.arange(len(df))]
+            if key is None
+            else list(df.groupby(key, sort=False).indices.values())
+        )
+        lagged = _lagged_rows(series, self.max_lag)
+        values = {
+            c: _without_level(df[c].to_numpy(dtype=float), series)
+            for c in dict.fromkeys(c for pair in pairs for c in pair)
+        }
+
         rows = []
         for a, b in pairs:
-            lc = lagged_correlations(
-                df[a].to_numpy(dtype=float),
-                df[b].to_numpy(dtype=float),
-                self.max_lag,
-            )
+            lc = _correlate(values[a], values[b], lagged)
             if lc["correlation"].notna().any():
                 best = lc.iloc[lc["correlation"].abs().idxmax()]
+                lag = int(best["lag"])
                 rows.append(
                     {
-                        "leading": a,
-                        "following": b,
-                        "best_lag": int(best["lag"]),
+                        "leading": a if lag >= 0 else b,
+                        "following": b if lag >= 0 else a,
+                        "best_lag": abs(lag),
                         "correlation_at_best_lag": float(best["correlation"]),
                         "correlation_at_zero": float(lc.loc[lc["lag"] == 0, "correlation"].iloc[0]),
                     }

@@ -33,7 +33,7 @@ from scipy.stats import (
     skew,
 )
 
-from tessa.analysis.base import AnalysisContext, prepare_xy
+from tessa.analysis.base import AnalysisContext, prepare_xy, warn_if_events_repeat
 from tessa.analysis.multiple_testing import benjamini_hochberg, bonferroni
 
 
@@ -104,6 +104,7 @@ class DistributionAnalysis:
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
+        warn_if_events_repeat(prep, "The p-values of DistributionAnalysis")
         X = prep.X
         y_str = np.array(prep.class_names)[prep.y]
 
