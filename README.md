@@ -55,7 +55,7 @@ names) to point it at yours. See `templates/analysis-project/README.md`.
 **Add tessa to an existing project:**
 
 ```bash
-uv add "tessa[dashboard] @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.3.0"
+uv add "tessa[dashboard] @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.4.0"
 uv add --editable ../ml_feature_analysis   # instead, to develop tessa alongside
 ```
 
@@ -65,8 +65,8 @@ is a workspace member of this repository). **Plain pip cannot**: it ignores
 exist. With pip, install both explicitly:
 
 ```bash
-pip install "asset_loader @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.3.0#subdirectory=packages/asset_loader" \
-            "tessa @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.3.0"
+pip install "asset_loader @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.4.0#subdirectory=packages/asset_loader" \
+            "tessa @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.4.0"
 ```
 
 **Develop tessa itself:** clone the repository and run `uv sync --all-extras`.

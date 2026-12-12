@@ -67,7 +67,7 @@ pass `columns=` to `ds.events()` so only the signals you analyse are read.
 
 ## Updating tessa
 
-Change the tag in `pyproject.toml` (e.g. `@v0.3.0` to `@v0.4.0`), then
+Change the tag in `pyproject.toml` (e.g. `@v0.4.0` to `@v0.5.0`), then
 `uv lock --upgrade-package tessa && uv sync`. Re-run the notebooks and check
 the results before committing: a new version can change them.
 

@@ -9,8 +9,8 @@ requires-python = ">=3.11"
 dependencies = [
     # Pinned to a release tag, so the notebooks keep producing the same results
     # until you bump it on purpose. The `dashboard` extra adds `tessa-dashboard`.
-    # Over HTTPS instead of SSH: git+https://github.com/alessandro-rubin/ml_feature_analysis@v0.3.0
-    "tessa[dashboard] @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.3.0",
+    # Over HTTPS instead of SSH: git+https://github.com/alessandro-rubin/ml_feature_analysis@v0.4.0
+    "tessa[dashboard] @ git+ssh://git@github.com/alessandro-rubin/ml_feature_analysis@v0.4.0",
 ]
 
 [dependency-groups]

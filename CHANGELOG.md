@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-12
+
+**When upgrading:**
+- Results can shift slightly for tables with derived features. They used to depend
+  on the process; they are reproducible from this version on.
+- In the agent tools, `confirm_on_holdout` reports under `holdout` (was
+  `separability`), and files can only be written below the working directory unless
+  `TESSA_OUTPUT_ROOT` is set.
+- `--provider groq`, `openrouter` and `local` have new default models. OpenRouter's
+  is free, and its provider logs what it is sent.
 
 ### Fixed
 - **Results are reproducible again when a table has derived features.** Features
