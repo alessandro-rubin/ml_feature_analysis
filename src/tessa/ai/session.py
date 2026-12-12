@@ -24,6 +24,7 @@ import polars as pl
 # Importing `tessa.features` alone does NOT do this — the default aggregator
 # registry is empty until `builtins` is imported.
 import tessa.features.builtins  # noqa: F401
+from tessa.ai.background import Background
 from tessa.config import Config
 from tessa.features import default_aggregator_registry, default_feature_registry
 from tessa.features.aggregates import AggregatorRegistry
@@ -88,8 +89,23 @@ class AgentSession:
     runs: dict[str, Run] = field(default_factory=dict)
     ledger: list[FeatureLedgerEntry] = field(default_factory=list)
     holdout_assets: tuple[str, ...] = ()
+    background: Background = field(default_factory=Background)
+    # Channels that must not be used, with the reason. They are not even loaded.
+    excluded: dict[str, str] = field(default_factory=dict)
     n_previewed: int = 0
+    n_searched: int = 0
     created_at: str = field(default_factory=_utcnow)
+
+    # ── channels ────────────────────────────────────────────────────────────
+
+    def channels(self) -> list[str]:
+        """The numeric raw channels of the built events: no timestamp, no label columns."""
+        if not self.events:
+            return []
+        schema = next(iter(self.events.values())).collect_schema()
+        other = {"event_id", self.cfg.asset_col, self.cfg.class_col, self.cfg.timestamp_col}
+        other.update(getattr(self.events, "label_cols", ()))
+        return [n for n in schema.names() if schema[n].is_numeric() and n not in other]
 
     # ── table access ────────────────────────────────────────────────────────
 
@@ -169,6 +185,7 @@ def create_session(
     random_state: int = 42,
     assume_sorted: bool = False,
     holdout_assets: tuple[str, ...] = (),
+    background: Background | None = None,
 ) -> AgentSession:
     """Create a session with cloned registries and register it in the store."""
     kwargs: dict[str, Any] = dict(
@@ -192,6 +209,8 @@ def create_session(
         features=default_feature_registry().copy(),
         aggregators=default_aggregator_registry().copy(),
         holdout_assets=tuple(holdout_assets),
+        background=background or Background(),
+        excluded=background.excluded() if background else {},
     )
     _SESSIONS[session.session_id] = session
     return session

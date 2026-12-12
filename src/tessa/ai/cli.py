@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from tessa.ai import tools, tracing
+from tessa.ai.background import BACKGROUND_ENV, load_background
 from tessa.ai.backend_openai import DEFAULT_MAX_TOKENS, PROVIDERS
 from tessa.ai.loop import run_loop
 from tessa.ai.prepare import prepare
@@ -70,6 +72,13 @@ def run_offline_script(data_root: str, labels_path: str | None, verbose: bool = 
 
     step("describe_data", tools.describe_data(sid))
     step("build_events", tools.build_events(sid))
+
+    print("\n-- the signals --")
+    step("profile_channels", tools.profile_channels(sid))
+    step("view_series", tools.view_series(sid, ["vibration"], points=10))
+    step("relate_channels", tools.relate_channels(sid))
+    step("search_features", tools.search_features(sid, top_n=3))
+
     step("list_capabilities", tools.list_capabilities(sid))
     step("describe_analysis(separability)", tools.describe_analysis("separability"))
 
@@ -232,6 +241,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--labels", help="Label table (.xlsx, .parquet or .csv)")
     parser.add_argument("--goal", help="What you want answered, in plain English")
     parser.add_argument(
+        "--context",
+        metavar="FILE",
+        help="TOML file with what you know about the data: what it is, units, what "
+        "channels and classes mean, channels that must not be used.",
+    )
+    parser.add_argument(
         "--provider",
         default="groq",
         choices=[*PROVIDERS, "anthropic"],
@@ -307,6 +322,14 @@ def main(argv: list[str] | None = None) -> int:
     if not Path(args.data_root).exists():
         print(f"data-root not found: {args.data_root}", file=sys.stderr)
         return 2
+
+    if args.context:
+        try:
+            load_background(args.context)  # a mistake in it should not cost a model call
+        except ValueError as exc:
+            print(f"\n{exc}\n", file=sys.stderr)
+            return 2
+        os.environ[BACKGROUND_ENV] = args.context
 
     if args.offline:
         return run_offline_script(args.data_root, args.labels, verbose=args.verbose)

@@ -306,6 +306,11 @@ rather than a traceback.
 | `create_session` | — | `data_root` | Start an analysis session and load the event labels. |
 | `describe_data` | session | `session_id` | Describe the raw data: assets, channel names and dtypes, and class balance. |
 | `build_events` | session | `session_id` | Build the lazy per-event dataset from the labels. |
+| `profile_channels` | events | `session_id` | See how each channel behaves: range, gaps, smoothness, and differences by class. |
+| `view_series` | events | `session_id`, `channels` | Look at signals over time: the typical course per class, or single events. |
+| `relate_channels` | events | `session_id` | See how channels move together in each class, and which one moves first. |
+| `search_features` | events | `session_id` | Try every ratio and lagged product of two channels, and return the best. |
+| `exclude_channels` | events | `session_id`, `channels`, `reason` | Stop using channels that give the answer away or would not be known in time. |
 | `list_capabilities` | session | `session_id` | List what you can currently use: features, aggregators, analyses, and the DSL. |
 | `describe_analysis` | — | `name` | Full parameter list and result frames for one analysis. |
 | `seed_builtin_features` | events | `session_id` | Register stock features (rolling mean/std, first difference, z-score) per channel. |
@@ -330,6 +335,75 @@ Every tool returns a JSON-serializable dict, and failures come back as
 only — scalars plus the shape of each result frame; use `get_result` to page into
 the rows you want. This keeps tool payloads small, which matters because every
 one of them becomes permanent context.
+
+---
+
+## Telling the agent what you know
+
+Names and numbers only go so far. What a channel measures, its unit, what a class
+label stands for, and which channels must not be used go into a TOML file:
+
+```toml
+# context.toml
+about = """
+Centrifugal pumps in a water plant. Flow and pressure follow demand, so their level
+says nothing about a fault by itself."""
+
+# Optional: a CSV you already have, with the columns channel (or column), unit and
+# description. The path is relative to this file.
+channel_list = "signals.csv"
+
+[classes]
+fault = "Impeller wear, found at the next inspection"
+
+[channels.flow_rate]            # adds to the list, or overrules it
+unit = "m3/h"
+description = "Measured at the discharge"
+
+[channels.operator_review_code]
+description = "Filled in by the operator after the event"
+use = false                     # never loaded, whatever the model asks for
+```
+
+```bash
+uv run tessa-agent --data-root data --labels labels.xlsx --context context.toml --goal "..."
+```
+
+`create_session` passes `about`, the classes and the excluded channels on to the
+model, `describe_data` the units and descriptions. A misspelt entry is an error, and
+a channel or class that the data does not have is reported, so `use = false` cannot
+fail silently. `save_run` stores it all in the manifest.
+
+With an MCP client, set `TESSA_CONTEXT` to the file's path in the server's `env`, or
+name the file in the chat: `create_session` takes a `context_path`. The text is sent
+to the model provider, and to Langfuse with `--trace`.
+
+---
+
+## Looking at the signals
+
+An analysis table has one row per event, so whatever happens within an event is
+invisible there unless a feature captures it. These tools show the samples, as
+numbers rather than as a plot. They take raw channels, or features the model made.
+
+| Tool | Answers |
+|---|---|
+| `profile_channels` | How does each channel behave: range, gaps, smooth or noisy, different by class? How often is it sampled? |
+| `view_series` | *When* do the classes differ? The typical course of an event per class, or single events, zoomed in if needed. |
+| `relate_channels` | How do two channels move together, and which one moves first? |
+| `search_features` | Does any ratio or lagged product of two channels separate the classes? |
+
+`profile_channels` also points out two things that make a result look better than it
+is: a channel that takes only a few values and yet separates the classes, which may be
+the label in disguise, and classes whose events differ in length, since minima and
+maxima move with the length alone. `exclude_channels` then removes a channel with
+every feature and table built on it.
+
+`search_features` tries dozens of expressions, and the best of many looks good by luck.
+It therefore ranks on half of the assets (`auc`) and reports the same feature on the
+other half (`check_auc`): around 0.5 there means that nothing was found. It combines
+two channels at a time. For three, the model supplies the physics: it creates, say,
+`hydraulic_power` from flow and pressure, and searches that against the motor power.
 
 ---
 
@@ -519,7 +593,9 @@ differs between servers is checked before the run, by `local.py`.
 | `expressions.py` | The AST-allowlist expression compiler |
 | `render.py` | JSON/truncation boundary (NaN → `null`, arrays summarized) |
 | `catalog.py` | Analysis catalogue by dataclass introspection + param coercion |
-| `tools.py` | The 20 tool functions |
+| `tools.py` | The 25 tool functions |
+| `background.py` | The context file: what the user knows about the data |
+| `explore.py` | What the signal tools compute |
 | `schemas.py` | Schema derivation + per-provider adapters |
 | `prompts.py` | System prompt and exploration playbook |
 | `prepare.py` | The fixed first steps, run before the model (`--prepare`) |
@@ -536,8 +612,8 @@ differs between servers is checked before the run, by `local.py`.
 ### Skipping the setup
 
 `tessa-agent --prepare` runs the first steps of the playbook before the model
-starts: session, description, events, stock features, a `baseline` table and its
-characterization. The results go into the first message, which also states the turn
+starts: session, description, events, channel profile, stock features, a `baseline`
+table and its characterization. The results go into the first message, which also states the turn
 limit. This saves about 6 turns. If a step fails, the model is told where and
 carries on. No holdout assets are reserved, so leave `--prepare` out if you want
 the model to end with `confirm_on_holdout`.
@@ -621,7 +697,9 @@ Each task is a generator, so every seed is a fresh dataset.
 | `provider[:model]` | the agent, e.g. `openrouter:qwen/qwen3.8-27b` |
 
 A model has to beat `search`, which takes two seconds and costs nothing, so
-**`efficiency` and `leak` are the tasks to watch**.
+**`efficiency` and `leak` are the tasks to watch**. The agent has the same brute force
+as a tool (`search_features`), so solving `lead_lag` or `ratio` shows that it uses its
+tools, not that it adds anything to them.
 
 **Scoring** is done in code, with no model as a judge. A contender names a verdict
 and the table it would use on new data. That table is rebuilt, trained on the

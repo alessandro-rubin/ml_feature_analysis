@@ -7,6 +7,7 @@ table it would use on new data. Scoring is the same for all of them.
 ``search`` is the one to beat. It tries a fixed grid of two-channel expressions
 and solves ``ordering``, ``lead_lag`` and ``ratio`` in seconds, so a model earns its
 cost only on the others: ``efficiency`` needs three channels, ``leak`` judgement.
+The agent has the same grid as a tool, ``search_features``.
 Mind that the grid and the tasks have the same author: it shows what brute force
 reaches when the right *kind* of feature is on its list, not that it would be on yours.
 """
@@ -17,7 +18,6 @@ import json
 import re
 from contextlib import chdir
 from dataclasses import dataclass, field
-from itertools import combinations
 from pathlib import Path
 from typing import Any, Callable
 
@@ -26,6 +26,7 @@ from sklearn.metrics import roc_auc_score
 
 from tessa.ai import tracing
 from tessa.ai.evals.tasks import Dataset
+from tessa.ai.explore import pair_expressions
 from tessa.ai.expressions import compile_feature_expression
 from tessa.ai.loop import BackendTurn, run_loop
 from tessa.ai.prepare import prepare
@@ -128,22 +129,7 @@ def oracle(data: Dataset) -> Submission:
     return Submission("separable", _recipe(registry, sources=["oracle"]))
 
 
-SEARCH_LAGS = (0, 2, 5, 10, 20)
 SEARCH_KEEPS = 5
-
-
-def _pairs(channels: list[str]) -> dict[str, str]:
-    """Every ratio and lagged product of two channels on a fixed grid."""
-
-    def centred(c: str) -> str:
-        return f'(pl.col("{c}") - pl.col("{c}").mean())'
-
-    grid = {}
-    for a, b in combinations(channels, 2):
-        grid[f"{a}__over__{b}"] = f'pl.col("{a}") / pl.col("{b}")'
-        for lag in sorted({s * k for k in SEARCH_LAGS for s in (-1, 1)}):
-            grid[f"{a}__x__{b}__{lag}"] = f"{centred(a)} * {centred(b)}.shift({lag})"
-    return grid
 
 
 def search(data: Dataset) -> Submission:
@@ -154,7 +140,7 @@ def search(data: Dataset) -> Submission:
     """
     channels = _channels(data)
     registry = _stock(data)
-    for name, expression in _pairs(channels).items():
+    for name, expression in pair_expressions({c: f'pl.col("{c}")' for c in channels}).items():
         _register(registry, name, expression)
 
     full = context(data.visible_root, data.visible_labels, _recipe(registry))
@@ -299,7 +285,7 @@ def agent(
         session = max(usable, key=lambda s: s.created_at)
         table = answer["table"] if named else session.active_table
         submission.recipe = session.recipes[table]
-        submission.columns = session.event_columns
+        submission.columns = session.channels() if session.excluded else session.event_columns
         submission.stats["table"] = table
         submission.stats["features"] = {
             e.name: e.expression for e in session.ledger if e.kind != "builtin"

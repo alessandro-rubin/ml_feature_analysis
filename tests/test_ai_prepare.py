@@ -34,7 +34,7 @@ def test_it_leaves_a_session_with_a_characterized_baseline(synthetic_root, synth
     assert session.active_table == "baseline"
     assert "vibration__diff1" in session.features.names()
     assert "separability" in session.runs["baseline"].ctx.results
-    assert "Continue with step 6" in text and '"verdict"' in text
+    assert "Continue with step 7" in text and '"verdict"' in text
     assert '"next"' not in text  # hints about steps that are already done
 
 
@@ -66,6 +66,6 @@ def test_a_wide_store_falls_back_to_the_raw_channels(tmp_path):
     pl.DataFrame(rows).write_parquet(tmp_path / "labels.parquet")
 
     text = prepare(str(tmp_path), str(tmp_path / "labels.parquet"))
-    assert "BudgetError" in text and "Continue with step 6" in text
+    assert "BudgetError" in text and "Continue with step 7" in text
     columns = _session(text).tables["baseline"].columns
     assert "s0__mean" in columns and not any("diff1" in c for c in columns)

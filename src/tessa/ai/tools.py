@@ -18,16 +18,20 @@ open-weight model rather than a frontier one:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import functools
 import inspect
 import os
 import typing
+from itertools import combinations
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import polars as pl
 
-from tessa.ai import render, tracing
+from tessa.ai import explore, render, tracing
+from tessa.ai.background import find_background
 from tessa.ai.catalog import (
     UnknownAnalysis,
     analysis_entry,
@@ -50,7 +54,7 @@ from tessa.features.builtins import (
     make_rolling_std,
     make_zscore,
 )
-from tessa.features.registry import FeatureSpec
+from tessa.features.registry import FeatureRegistry, FeatureSpec
 from tessa.features.windows import WindowSpec, materialize as materialize_frames
 from tessa.results.store import ResultStore
 
@@ -60,6 +64,17 @@ MAX_COLUMNS = 400
 # at least helps. Below, the pair looks alike under the current features.
 SEPARATES, HELPS = 0.95, 0.75
 MAX_PREVIEW_ROWS = 5000
+
+# A channel that takes so few values within an event is a code or a state, not a
+# measurement. If it also separates the classes, it may be the label in disguise.
+FEW_VALUES = 10
+
+# What the exploration tools take at once: enough to compare, small enough to read.
+MAX_PROFILED = 25
+MAX_COMPARED = 8
+MAX_SERIES_EVENTS = 4
+MAX_SERIES_VALUES = 2500
+SEARCH_AGGREGATORS = ["mean", "std", "min", "max"]
 
 _BUILTIN_KINDS = {
     "roll_mean": make_rolling_mean,
@@ -204,6 +219,58 @@ def _need_events(s: AgentSession) -> dict[str, pl.LazyFrame]:
     return s.events
 
 
+def _load_events(s: AgentSession, labels: pl.DataFrame):
+    """The events behind ``labels``, without the channels that must not be used."""
+    events = build_events_dict(labels, s.cfg, columns=s.event_columns)
+    for key in events:
+        events[key] = events[key].drop(list(s.excluded), strict=False)
+    return events
+
+
+def _signals(s: AgentSession, names: list[str] | None, at_most: int | None = None) -> list[str]:
+    """Channels or registered features to look at; all raw channels by default."""
+    available = s.channels()
+    if names is None:
+        names = available
+        if at_most and len(names) > at_most:
+            raise ToolError(
+                "InvalidArgument",
+                f"There are {len(names)} channels; this takes {at_most} at a time.",
+                "Name the ones to look at in `channels`. profile_channels takes them all and "
+                "shows which are worth it.",
+            )
+    names = list(dict.fromkeys(names))
+    if ruled_out := [n for n in names if n in s.excluded]:
+        raise ToolError(
+            "InvalidArgument",
+            f"Excluded channel(s): { {n: s.excluded[n] for n in ruled_out} }.",
+            "Leave them out.",
+        )
+    if unknown := [n for n in names if n not in available and n not in s.features]:
+        raise ToolError(
+            "NotFound",
+            f"Unknown channel(s) or feature(s) {unknown}.",
+            f"Numeric channels: {available}.",
+        )
+    if not names or (at_most and len(names) > at_most):
+        raise ToolError(
+            "InvalidArgument", f"Name 1 to {at_most or 'all'} channels, got {len(names)}."
+        )
+    return names
+
+
+def _event_classes(s: AgentSession) -> dict[str, str]:
+    """The class of every built event."""
+    cc = s.cfg.class_col
+    events = _need_events(s)
+    firsts = pl.collect_all([lf.select(pl.col(cc).first()) for lf in events.values()])
+    return {
+        key: str(df[cc][0])
+        for key, df in zip(events, firsts, strict=True)
+        if df.height and df[cc][0] is not None
+    }
+
+
 def _need_table(s: AgentSession, table: str | None) -> str:
     key = table or s.active_table
     if key is None:
@@ -253,6 +320,7 @@ def create_session(
     filename_pattern: str | None = None,
     random_state: int = 42,
     holdout_assets: list[str] | None = None,
+    context_path: str | None = None,
 ) -> dict:
     """Start an analysis session and load the event labels. Call this first.
 
@@ -268,9 +336,11 @@ def create_session(
         random_state: Seed threaded through every estimator.
         holdout_assets: Assets hidden from the whole exploration, so
             confirm_on_holdout has genuinely unseen data at the end.
+        context_path: TOML file describing the data, if the user names one.
 
     Returns:
-        The session_id required by every other tool, plus the classes and assets found.
+        The session_id required by every other tool, the classes and assets found, and
+        under `background` what the user says about the data.
     """
     root = Path(data_root)
     if not root.exists():
@@ -284,6 +354,7 @@ def create_session(
         filename_pattern=filename_pattern,
         random_state=random_state,
         holdout_assets=tuple(holdout_assets or ()),
+        background=find_background(context_path),
     )
     out: dict[str, Any] = {"session_id": s.session_id, "data_root": str(root)}
 
@@ -295,8 +366,21 @@ def create_session(
         out.update(_label_summary(s))
     else:
         out["note"] = "No labels loaded; only unsupervised analyses will be available."
+    if told := _background_summary(s, out.get("class_counts")):
+        out["background"] = told
     out["next"] = "describe_data, then build_events"
     return out
+
+
+def _background_summary(s: AgentSession, classes: dict[str, int] | None) -> dict[str, Any]:
+    known = s.background
+    told: dict[str, Any] = {
+        "about": known.about,
+        "classes": known.classes,
+        "excluded_channels": s.excluded,
+        "classes_not_in_the_labels": [c for c in known.classes if classes and c not in classes],
+    }
+    return {k: v for k, v in told.items() if v}
 
 
 def _label_summary(s: AgentSession) -> dict[str, Any]:
@@ -326,7 +410,8 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
         asset_id: Inspect this asset's channels; defaults to the first asset.
 
     Returns:
-        Assets, channels with dtypes, class counts and per-asset event counts.
+        Assets, channels with dtypes and what the user says they measure, class counts
+        and per-asset event counts.
     """
     from tessa.dataset import Dataset
 
@@ -346,11 +431,20 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
         out["inspected_asset"] = target
         out["channels"] = [
             {"name": n, "dtype": str(schema[n]), "numeric": bool(schema[n].is_numeric())}
+            | s.background.note(n)
             for n in schema.names()
+            if n not in s.excluded
         ]
         out["numeric_channels"] = [
-            n for n in schema.names() if schema[n].is_numeric() and n != s.cfg.timestamp_col
+            n
+            for n in schema.names()
+            if schema[n].is_numeric() and n != s.cfg.timestamp_col and n not in s.excluded
         ]
+        if s.excluded:
+            out["excluded_channels"] = s.excluded
+        # A misspelt name in the context file would otherwise go unnoticed.
+        if absent := [n for n in s.background.channels if n not in schema.names()]:
+            out["described_but_not_in_this_asset"] = absent
     if s.labels is not None:
         out.update(_label_summary(s))
         ac, cc = s.cfg.asset_col, s.cfg.class_col
@@ -379,8 +473,14 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
     if s.holdout_assets:
         ac = s.cfg.asset_col
         labels = labels.filter(~pl.col(ac).is_in(list(s.holdout_assets)))
-    s.events = build_events_dict(labels, s.cfg, columns=columns)
+    if ruled_out := [c for c in columns or () if c in s.excluded]:
+        raise ToolError(
+            "InvalidArgument",
+            f"Excluded channel(s): { {c: s.excluded[c] for c in ruled_out} }.",
+            "Leave them out of `columns`.",
+        )
     s.event_columns = columns
+    s.events = _load_events(s, labels)
     per_asset: dict[str, int] = {}
     for eid in s.events:
         asset = eid.split("_")[0]
@@ -390,11 +490,324 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
         "n_events": len(s.events),
         "events_per_asset": per_asset,
         "holdout_excluded": list(s.holdout_assets),
-        "next": "seed_builtin_features and/or create_feature, then materialize",
+        "next": "profile_channels, then seed_builtin_features and materialize",
     }
 
 
-# ── 2. features ──────────────────────────────────────────────────────────────
+# ── 2. the signals themselves ────────────────────────────────────────────────
+
+
+@tool
+def exclude_channels(session_id: str, channels: list[str], reason: str) -> dict:
+    """Stop using channels that give the answer away or would not be known in time.
+
+    They are not loaded from here on. Tables that contain them and features that read
+    them are removed, so build a new table afterwards.
+
+    Args:
+        session_id: From create_session.
+        channels: Raw channels to leave out.
+        reason: Why they must not be used. Recorded with a saved run.
+
+    Returns:
+        Everything excluded so far, and the features and tables that were removed.
+    """
+    s = _session(session_id)
+    _need_events(s)
+    if not reason or not reason.strip():
+        raise ToolError("InvalidArgument", "A reason is required.")
+    left = [c for c in s.channels() if c not in channels]
+    if unknown := [c for c in channels if c not in s.channels() and c not in s.excluded]:
+        raise ToolError(
+            "NotFound", f"Unknown channel(s) {unknown}.", f"Numeric channels: {s.channels()}."
+        )
+    if not left:
+        raise ToolError("InvalidArgument", "That would leave no channel to analyse.")
+
+    s.excluded |= {c: reason.strip() for c in channels if c not in s.excluded}
+    if s.event_columns is not None:
+        s.event_columns = [c for c in s.event_columns if c not in s.excluded]
+    assert s.events is not None
+    for key in s.events:
+        s.events[key] = s.events[key].drop(list(s.excluded), strict=False)
+
+    features = [n for n, f in s.features.specs().items() if set(f.deps) & set(s.excluded)]
+    for name in features:
+        s.features.unregister(name)
+        if entry := s.ledger_entry(name):
+            entry.verdict = "dropped: reads an excluded channel"
+    tables = [
+        name
+        for name, df in s.tables.items()
+        if any(c.startswith(tuple(f"{x}__" for x in [*s.excluded, *features])) for c in df.columns)
+    ]
+    for name in tables:
+        del s.tables[name], s.recipes[name]
+        s.invalidate_runs(name)
+    if s.active_table in tables:
+        s.active_table = next(reversed(s.tables), None)
+    return {
+        "session_id": session_id,
+        "excluded_channels": s.excluded,
+        "channels_left": left,
+        "features_removed": features,
+        "tables_removed": tables,
+        "next": "materialize a new baseline (feature_names='__all__' includes the stock "
+        "features that are left), then characterize_classes on it",
+    }
+
+
+@tool
+def profile_channels(session_id: str, channels: list[str] | None = None) -> dict:
+    """See how each channel behaves: range, gaps, smoothness, and differences by class.
+
+    Start here. It also tells how often the data is sampled, which is what window sizes
+    in an expression count, and points out channels that look like a hidden label.
+
+    Args:
+        session_id: From create_session.
+        channels: Raw channels, or features you created. Defaults to all channels.
+
+    Returns:
+        One row per channel, best separating first. `smoothness` is the correlation of
+        a sample with the one before (1 is a smooth curve, 0 is noise); `best_auc` runs
+        from 0.5 (no difference between classes) to 1, and 0.6 to 0.7 is common by chance.
+    """
+    s = _session(session_id)
+    events = _need_events(s)
+    asked = channels is not None
+    names = _signals(s, channels)
+    rows = explore.profile(events, s.cfg, names, s.features)
+    for row in rows:
+        if row["distinct_values_per_event"] <= FEW_VALUES and row["best_auc"] >= SEPARATES:
+            row["warning"] = (
+                "Takes only a few values, yet separates the classes: it may have been "
+                "filled in afterwards, or encode the label. If it would not be known when "
+                "the answer is needed, use exclude_channels."
+            )
+    sampling = explore.sampling(events, s.cfg.timestamp_col, _event_classes(s))
+    if sampling["length_auc"] >= HELPS:
+        sampling["warning"] = (
+            "Events of one class are longer. Minima, maxima, counts and sums change with "
+            "the length alone, so check that a feature built on them is not just that."
+        )
+    out: dict[str, Any] = {
+        "session_id": session_id,
+        "sampling": _short(sampling),
+        "n_channels": len(rows),
+        "rows": _short(rows if asked else rows[:MAX_PROFILED]),
+    }
+    if len(out["rows"]) < len(rows):
+        out["not_shown"] = [r["channel"] for r in rows[MAX_PROFILED:]]
+    return _fit(out, "Ask for fewer channels at a time.")
+
+
+@tool
+def view_series(
+    session_id: str,
+    channels: list[str],
+    event_ids: list[str] | None = None,
+    points: int = 20,
+    start: float = 0.0,
+    end: float = 1.0,
+    center: bool = False,
+) -> dict:
+    """Look at signals over time: the typical course per class, or single events.
+
+    Shows WHEN classes differ (a drift, a spike, only at the end), which a table with
+    one row per event cannot.
+
+    Args:
+        session_id: From create_session.
+        channels: Raw channels, or features you created.
+        event_ids: Show these events one by one instead of the typical course per class.
+        points: Number of equal time steps.
+        start: Fraction of the event to start at; with `end`, enlarges a part.
+        end: Fraction of the event to end at.
+        center: Subtract each event's own mean, to compare shapes rather than levels.
+
+    Returns:
+        Per class: median and quartiles over the events at every step, and some event
+        ids. Per event: mean, min and max at every step.
+    """
+    s = _session(session_id)
+    events = _need_events(s)
+    names = _signals(s, channels, MAX_COMPARED)
+    if not 0 <= start < end <= 1:
+        raise ToolError("InvalidArgument", "Use fractions with 0 <= start < end <= 1.")
+    if unknown := [e for e in event_ids or () if e not in events]:
+        raise ToolError(
+            "NotFound",
+            f"Unknown event_ids {unknown}.",
+            "Call this without event_ids to get some for each class.",
+        )
+    if len(event_ids or ()) > MAX_SERIES_EVENTS:
+        raise ToolError("InvalidArgument", f"Look at {MAX_SERIES_EVENTS} events at most.")
+    class_of = _event_classes(s)
+    n_lines = 3 * len(names) * (len(event_ids) if event_ids else len(set(class_of.values())))
+    if points < 2 or points * n_lines > MAX_SERIES_VALUES:
+        raise ToolError(
+            "BudgetError",
+            f"{points} points for this many series are too many to read.",
+            f"Use 2 to {max(2, MAX_SERIES_VALUES // n_lines)} points, or fewer channels.",
+        )
+
+    out: dict[str, Any] = {"session_id": session_id, "points": points, "from": start, "to": end}
+    if event_ids:
+        out["events"] = {}
+        for event in event_ids:
+            course = explore.event_course(
+                events[event], s.cfg, names, s.features, points, start, end
+            )
+            if center:
+                course = {c: explore.centred(lines) for c, lines in course.items()}
+            out["events"][event] = {"class": class_of.get(event), "channels": _short(course)}
+        return out
+    chosen = explore.sample_events(class_of)
+    out["channels"] = _short(
+        explore.class_course(events, chosen, s.cfg, names, s.features, points, start, end, center)
+    )
+    out["events_per_class"] = {name: len(ids) for name, ids in chosen.items()}
+    out["example_event_ids"] = {name: ids[:3] for name, ids in chosen.items()}
+    return out
+
+
+@tool
+def relate_channels(session_id: str, channels: list[str] | None = None, max_lag: int = 20) -> dict:
+    """See how channels move together in each class, and which one moves first.
+
+    Use it when no channel separates the classes by itself: the difference may be in how
+    two of them relate.
+
+    Args:
+        session_id: From create_session.
+        channels: 2 to 8 raw channels, or features you created. Defaults to all channels.
+        max_lag: How many samples apart to look for the strongest correlation.
+
+    Returns:
+        One row per pair, the one that differs most between classes first. `peak_lag` is
+        how many samples channel_b trails channel_a; negative means channel_b moves first.
+        To use a lag of 5 in an expression, write pl.col("a") * pl.col("b").shift(-5).
+    """
+    s = _session(session_id)
+    events = _need_events(s)
+    names = _signals(s, channels, MAX_COMPARED)
+    if len(names) < 2 or not 0 <= max_lag <= 500:
+        raise ToolError("InvalidArgument", "Give at least 2 channels, and a max_lag of 0 to 500.")
+    chosen = explore.sample_events(_event_classes(s))
+    rows = explore.relations(events, chosen, s.cfg, names, s.features, max_lag)
+    return _fit({"session_id": session_id, "rows": _short(rows)}, "Ask for fewer channels.")
+
+
+@tool
+def search_features(
+    session_id: str,
+    channels: list[str] | None = None,
+    lags: list[int] | None = None,
+    classes: list[str] | None = None,
+    top_n: int = 8,
+) -> dict:
+    """Try every ratio and lagged product of two channels, and return the best.
+
+    Brute force for relations you would otherwise have to guess, in one call. It only
+    combines two at a time: when physics suggests three, create the product of two with
+    create_feature and pass that feature in `channels` along with the third.
+
+    Args:
+        session_id: From create_session.
+        channels: 2 to 8 raw channels, or features you created. Defaults to all channels.
+        lags: Shifts in samples to try for the products. Defaults to 0, 2, 5, 10 and 20.
+        classes: Two classes to tell apart. Defaults to every pair, averaged.
+        top_n: How many expressions to return.
+
+    Returns:
+        Expressions for create_feature, best first. `auc` was measured on half of the
+        assets and `check_auc` on the other half: near 0.5 means the find was luck.
+    """
+    s = _session(session_id)
+    events = _need_events(s)
+    names = _signals(s, channels, MAX_COMPARED)
+    lags = sorted({abs(int(x)) for x in (explore.SEARCH_LAGS if lags is None else lags)})
+    if len(names) < 2 or len(lags) > 8:
+        raise ToolError("InvalidArgument", "Give at least 2 channels and at most 8 lags.")
+    operands = {}
+    for name in names:
+        entry = s.ledger_entry(name)
+        if name not in s.features:
+            operands[name] = f'pl.col("{name}")'
+        elif entry is not None and entry.kind == "feature":
+            # Spelled out, so that the result is an expression over raw channels.
+            operands[name] = f"({entry.expression})"
+        else:
+            raise ToolError(
+                "InvalidArgument",
+                f"{name!r} is a stock feature.",
+                "Pass raw channels, or features you made with create_feature.",
+            )
+
+    candidates = explore.pair_expressions(operands, lags)
+    registry = FeatureRegistry()
+    for name, expression in candidates.items():
+        compiled = compile_feature_expression(expression)
+        registry.register(FeatureSpec(name=name, deps=compiled.deps, factory=compiled.factory))
+    table = materialize_frames(
+        events,
+        WindowSpec.event(),
+        s.cfg,
+        sources=list(candidates),
+        aggregators=SEARCH_AGGREGATORS,
+        feature_names=list(candidates),
+        feature_registry=registry,
+        aggregator_registry=s.aggregators,
+    )
+    known = sorted(table[s.cfg.class_col].cast(pl.String).drop_nulls().unique())
+    pairs = list(combinations(known, 2))
+    if classes:
+        if len(set(classes)) != 2 or not set(classes) <= set(known):
+            raise ToolError("InvalidArgument", "Name two classes.", f"Classes: {known}.")
+        pairs = [(classes[0], classes[1])]
+    ranked = explore.rank_candidates(
+        table,
+        [f"{name}__{a}" for name in candidates for a in SEARCH_AGGREGATORS],
+        s.cfg.class_col,
+        pairs,
+    )
+    s.n_searched += len(candidates)
+
+    best: dict[str, dict[str, Any]] = {}
+    for row in ranked:  # the best aggregator of each expression
+        name, _, aggregator = row.pop("column").rpartition("__")
+        best.setdefault(
+            name, {"expression": candidates[name], "best_aggregator": aggregator, **row}
+        )
+    return {
+        "session_id": session_id,
+        "n_tried": len(candidates),
+        "rows": _short(list(best.values())[: max(1, min(top_n, 20))]),
+        "next": "create_feature the ones that have a plausible reason to work and a good "
+        "check_auc, then materialize and score_features.",
+    }
+
+
+def _short(value: Any) -> Any:
+    """JSON-ready with 4 significant digits: these payloads are mostly numbers."""
+    if isinstance(value, dict):
+        return {str(k): _short(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, np.ndarray)):
+        return [_short(v) for v in value]
+    if isinstance(value, (float, np.floating)):
+        return float(f"{value:.4g}") if np.isfinite(value) else None
+    return render.jsonable(value)
+
+
+def _fit(payload: dict[str, Any], advice: str) -> dict[str, Any]:
+    payload, trimmed = render.fit_bytes(payload)
+    if trimmed:
+        payload["note"] = f"Trimmed to fit. {advice}"
+    return payload
+
+
+# ── 3. features ──────────────────────────────────────────────────────────────
 
 
 @tool
@@ -457,7 +870,7 @@ def seed_builtin_features(
         The feature names registered, and any that were skipped as duplicates.
     """
     s = _session(session_id)
-    events = _need_events(s)
+    _need_events(s)
     kinds = kinds or ["roll_mean", "roll_std", "diff1"]
     windows = windows or [10, 50]
     unknown = [k for k in kinds if k not in _BUILTIN_KINDS]
@@ -469,10 +882,7 @@ def seed_builtin_features(
         )
 
     if sources is None:
-        schema = next(iter(events.values())).collect_schema()
-        label_like = {"event_id", s.cfg.asset_col, s.cfg.class_col, s.cfg.timestamp_col}
-        label_like.update(getattr(events, "label_cols", ()))
-        sources = [n for n in schema.names() if schema[n].is_numeric() and n not in label_like]
+        sources = s.channels()
 
     added, skipped = [], []
     for source in sources:
@@ -723,7 +1133,7 @@ def drop_feature(session_id: str, name: str, kind: str = "feature") -> dict:
     return {"session_id": session_id, "dropped": name, "remaining": registry.names()}
 
 
-# ── 3. materialization ───────────────────────────────────────────────────────
+# ── 4. materialization ───────────────────────────────────────────────────────
 
 
 @tool
@@ -797,18 +1207,7 @@ def materialize(
             f"Registered aggregators: {s.aggregators.names()}.",
         )
 
-    schema = next(iter(events.values())).collect_schema()
-    label_like = {"event_id", s.cfg.asset_col, s.cfg.class_col}
-    label_like.update(getattr(events, "label_cols", ()))
-    n_sources = (
-        len(sources)
-        if sources is not None
-        else sum(
-            1
-            for n in schema.names()
-            if schema[n].is_numeric() and n != s.cfg.timestamp_col and n not in label_like
-        )
-    )
+    n_sources = len(s.channels() if sources is None else sources)
     projected = (n_sources + feature_count) * len(aggs)
     if projected > max_columns:
         raise ToolError(
@@ -890,7 +1289,7 @@ def set_active_table(session_id: str, table_name: str) -> dict:
     return {"session_id": session_id, "active_table": key, "shape": list(s.tables[key].shape)}
 
 
-# ── 4. analysis ──────────────────────────────────────────────────────────────
+# ── 5. analysis ──────────────────────────────────────────────────────────────
 
 
 @tool
@@ -1117,7 +1516,7 @@ def _weakest_pair(run) -> dict[str, Any]:
     }
 
 
-# ── 5. scoring the invented features ─────────────────────────────────────────
+# ── 6. scoring the invented features ─────────────────────────────────────────
 
 
 @tool
@@ -1175,7 +1574,8 @@ def score_features(
     wanted = feature_names or invented
     out["scored"] = _per_feature_metrics(s, run, wanted, key)
     out["selection_bias_caution"] = (
-        f"{s.n_previewed} feature(s) were previewed this session. Gains measured on "
+        f"{s.n_previewed} feature(s) were previewed and {s.n_searched} tried by "
+        "search_features this session. Gains measured on "
         "the same data you selected on are optimistic; p-values here are "
         "permutation-based and folds are asset-grouped, but only confirm_on_holdout "
         "tests genuinely unseen assets."
@@ -1227,6 +1627,8 @@ def feature_ledger(session_id: str) -> dict:
     return {
         "session_id": session_id,
         "n_previewed": s.n_previewed,
+        "n_searched": s.n_searched,
+        "excluded_channels": s.excluded,
         "entries": s.ledger_as_dicts(),
     }
 
@@ -1260,7 +1662,7 @@ def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
     if held.is_empty():
         raise ToolError("NotFound", "No labelled events belong to the held-out assets.")
 
-    events = build_events_dict(held, s.cfg, columns=s.event_columns)
+    events = _load_events(s, held)
     df = materialize_frames(events, cfg=s.cfg, **s.recipes[key])
     try:
         result = holdout_test(s.run_for(key).ctx, df)
@@ -1277,7 +1679,7 @@ def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
     }
 
 
-# ── 6. persistence ───────────────────────────────────────────────────────────
+# ── 7. persistence ───────────────────────────────────────────────────────────
 
 
 @tool
@@ -1316,6 +1718,8 @@ def save_run(session_id: str, name: str | None = None, table: str | None = None)
             "session_id": session_id,
             "feature_ledger": s.ledger_as_dicts(),
             "holdout_assets": list(s.holdout_assets),
+            "background": dataclasses.asdict(s.background),
+            "excluded_channels": s.excluded,
         },
     )
     return {
@@ -1361,6 +1765,11 @@ TOOL_FUNCTIONS: list[Callable[..., dict]] = [
     create_session,
     describe_data,
     build_events,
+    profile_channels,
+    view_series,
+    relate_channels,
+    search_features,
+    exclude_channels,
     list_capabilities,
     describe_analysis,
     seed_builtin_features,

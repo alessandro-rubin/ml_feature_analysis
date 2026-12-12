@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import time
@@ -20,6 +21,7 @@ from statistics import mean
 from typing import Any, Callable
 
 from tessa.ai import tracing
+from tessa.ai.background import BACKGROUND_ENV
 from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
 from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
 from tessa.ai.prompts import system_prompt
@@ -328,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "run":
+        # The user's own context file is about other data.
+        os.environ.pop(BACKGROUND_ENV, None)
         try:
             if args.trace:
                 tracing.enable()
