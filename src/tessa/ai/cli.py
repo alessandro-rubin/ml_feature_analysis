@@ -144,6 +144,12 @@ def run_offline_script(data_root: str, labels_path: str | None, verbose: bool = 
         "score_features",
         tools.score_features(sid, table="augmented", baseline_table="baseline"),
     )
+    idea = {
+        "name": "vibration__swing",
+        "expression": 'pl.col("vibration").rolling_max(10) - pl.col("vibration").rolling_min(10)',
+        "rationale": "offline script: local swing",
+    }
+    step("try_features", tools.try_features(sid, [idea], table_name="tried"))
     step("feature_ledger", tools.feature_ledger(sid))
 
     print("\n-- persistence --")

@@ -41,20 +41,23 @@ _PLAYBOOK = """\
 6. characterize_classes — the first-pass battery. Read three things from it:
    the separability verdict, the top-ranked features, and the WEAKEST CLASS PAIR.
 7. Aim at the weakness. Ask why those two classes look alike under the current
-   features, and what a signal that told them apart would look like. Do not guess
-   what you can look up: view_series shows the course of an event, relate_channels
-   how channels move together, search_features tries every combination of two.
-8. Invent 3-6 candidate features targeting that weakness. For each, state a
-   physical or statistical reason it should help — a rationale is required.
-   preview_feature first; reject a candidate whose null_fraction is above ~0.3
+   features, and what a signal that told them apart would look like. Look at the
+   signals: view_series shows the course of an event, relate_channels how channels
+   move together, search_features which relations of two channels hold up.
+8. Invent 3-6 candidate features targeting that weakness. Start from what the
+   channels measure and what they mean together; add what the search found, but do
+   not let it replace your own ideas. For each, state a physical or statistical
+   reason it should help — a rationale is required.
+9. try_features — create them, build a table with them and score it against the
+   baseline, in one call. Test ideas early: an idea that is only described in the
+   report counts for nothing. Distrust a feature whose null_fraction is above ~0.3
    or whose n_unique is tiny, since it cannot discriminate anything.
-9. create_feature the survivors, then materialize a NEW table
-   (table_name="augmented_1") including them.
-10. score_features(table="augmented_1", baseline_table="baseline") — did it help?
-11. drop_feature anything that did not earn its place. A feature that was tried
+   (preview_feature, create_feature, materialize and score_features do the same step
+   by step, for when you need control.)
+10. drop_feature anything that did not earn its place. A feature that was tried
     and failed is itself a finding; the ledger records it either way.
-12. Repeat 7-11 while the gains are still worth having.
-13. confirm_on_holdout if the session reserved holdout assets. Then save_run and
+11. Repeat 7-10 while the gains are still worth having.
+12. confirm_on_holdout if the session reserved holdout assets. Then save_run and
     write_report.
 
 # Using what is known about the data
@@ -64,9 +67,9 @@ _PLAYBOOK = """\
   channels in ways their units allow.
 - Where they are silent, say in the report what you assumed a channel to be.
 - A channel that would not be known when the answer is needed, or that encodes the
-  label, makes a perfect and worthless result. Remove it with exclude_channels, and in
-  the same turn rebuild the baseline (materialize, characterize_classes). Then carry
-  on with the remaining channels from step 7: taking the leak out is not the answer yet.
+  label, makes a perfect and worthless result. Remove it with exclude_channels, which
+  also redoes the baseline. Then carry on from step 7 with the channels that are left:
+  taking the leak out is not the answer yet.
 
 # Writing feature expressions
 

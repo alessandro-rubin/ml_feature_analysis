@@ -201,10 +201,10 @@ def test_relate_finds_which_channel_moves_first(opened):
 def test_search_finds_a_ratio_and_exposes_luck(opened):
     session_id = opened("ratio")
     found = tools.search_features(session_id)
-    best, others = found["rows"][0], found["rows"][1:]
+    (best,) = found["rows"]
     assert best["expression"] == 'pl.col("load") / pl.col("motor_current")'
     assert best["check_auc"] == 1.0
-    assert all(r["check_auc"] < 0.8 for r in others)
+    assert found["n_failed_the_check"] == 7
     # What it returns can be used as it is, and it counts towards the caution.
     assert "error" not in tools.create_feature(session_id, "r", best["expression"], "physics")
     assert get_session(session_id).n_searched == found["n_tried"]
@@ -213,7 +213,9 @@ def test_search_finds_a_ratio_and_exposes_luck(opened):
 def test_search_builds_on_a_feature_of_the_model(opened):
     """Three channels: the physics comes from the model, the rest is brute force."""
     session_id = opened("efficiency")
-    assert tools.search_features(session_id)["rows"][0]["check_auc"] < 0.8
+    # Weak finds are not offered: agents built on those instead of thinking further.
+    nothing = tools.search_features(session_id)
+    assert nothing["rows"] == [] and "several of them mean together" in nothing["next"]
     product = 'pl.col("flow_rate") * pl.col("discharge_pressure")'
     tools.create_feature(session_id, "hydraulic_power", product, rationale="power delivered")
     best = tools.search_features(session_id, ["hydraulic_power", "motor_power"])["rows"][0]
@@ -238,7 +240,27 @@ def test_a_difference_that_turns_around_on_other_assets_is_exposed():
         }
     )
     (row,) = explore.rank_candidates(table, ["f"], "class", [("a", "b")])
-    assert row["auc"] == 1.0 and row["check_auc"] == 0.0
+    assert row["auc"] == 1.0 and row["check_auc"] == 0.0 and row["holds"] is False
+
+
+def test_what_counts_as_luck_depends_on_the_number_of_events():
+    """A modest difference holds up with many events and proves nothing with few."""
+
+    def holds(events_per_class):
+        n = events_per_class
+        half = np.tile(np.linspace(0, 1, n), 2) + np.repeat([0.0, 0.2], n)
+        table = pl.DataFrame(
+            {
+                "asset_id": ["A"] * 2 * n + ["B"] * 2 * n,
+                "class": (["a"] * n + ["b"] * n) * 2,
+                "f": np.tile(half, 2),
+            }
+        )
+        (row,) = explore.rank_candidates(table, ["f"], "class", [("a", "b")])
+        assert 0.55 < row["check_auc"] < 0.75
+        return row["holds"]
+
+    assert holds(200) and not holds(5)
 
 
 def test_too_few_assets_means_no_check():
@@ -247,7 +269,7 @@ def test_too_few_assets_means_no_check():
         {"asset_id": ["A"] * 6, "class": ["a", "b"] * 3, "f": [1.0, 2.0, 1.1, 2.1, 1.2, 2.2]}
     )
     assert explore.rank_candidates(table, ["f"], "class", [("a", "b")]) == [
-        {"column": "f", "auc": 1.0, "check_auc": None}
+        {"column": "f", "auc": 1.0, "check_auc": None, "holds": None}
     ]
 
 
@@ -261,11 +283,11 @@ def test_excluding_a_channel_removes_everything_built_on_it(opened):
     tools.materialize(session_id, sources=["load"], table_name="clean")
 
     out = tools.exclude_channels(session_id, ["operator_review_code"], "filled in afterwards")
-    assert out["tables_removed"] == ["baseline"]
-    assert all(n.startswith("operator_review_code") for n in out["features_removed"])
+    assert out["tables_removed"] == ["baseline"] and out["n_features_removed"] == 5
     session = get_session(session_id)
-    assert session.active_table == "clean"
+    assert session.active_table == "clean" and "rebuilt" not in out
     assert "load__diff1" in session.features.names()
+    assert not [n for n in session.features.names() if "operator" in n]
 
     table = tools.materialize(session_id, feature_names="__all__")
     assert "error" not in table
@@ -273,6 +295,87 @@ def test_excluding_a_channel_removes_everything_built_on_it(opened):
     assert tools.feature_ledger(session_id)["excluded_channels"] == {
         "operator_review_code": "filled in afterwards"
     }
+
+
+def test_excluding_redoes_the_table_in_use(opened, quick_separability):
+    """Redoing it by hand took agents most of their turns."""
+    session_id = opened("leak")
+    tools.seed_builtin_features(session_id)
+    tools.materialize(session_id, feature_names="__all__")
+    assert tools.characterize_classes(session_id)["separability"]["verdict"] == "separable"
+
+    out = tools.exclude_channels(session_id, ["operator_review_code"], "filled in afterwards")
+    session = get_session(session_id)
+    assert out["rebuilt"]["table"] == "baseline" == session.active_table
+    assert out["separability"]["verdict"] == "not separable"
+    columns = session.tables["baseline"].columns
+    assert "load__diff1__mean" in columns and not [c for c in columns if "operator" in c]
+
+
+# ── try_features ─────────────────────────────────────────────────────────────
+
+ETA = {
+    "name": "eta",
+    "expression": 'pl.col("flow_rate") * pl.col("discharge_pressure") / pl.col("motor_power")',
+    "rationale": "hydraulic over shaft power",
+}
+
+
+@pytest.fixture
+def with_baseline(opened, quick_separability):
+    session_id = opened("efficiency")
+    tools.seed_builtin_features(session_id)
+    tools.materialize(session_id, feature_names="__all__")
+    return session_id
+
+
+def test_an_idea_is_tested_in_one_call(with_baseline):
+    out = tools.try_features(with_baseline, [ETA])
+    assert out["table"] == "augmented_1" and out["baseline_table"] == "baseline"
+    assert out["separability"]["verdict"] == "separable" and out["verdict_changed"]
+    (scored,) = out["scored"]
+    assert scored["feature"] == "eta" and scored["max_pair_auc"] == 1.0
+    assert scored["null_fraction"] == 0
+
+    session = get_session(with_baseline)
+    baseline, table = session.tables["baseline"].columns, session.tables["augmented_1"].columns
+    assert set(table) - set(baseline) == {f"eta__{a}" for a in ("mean", "std", "min", "max")}
+
+
+def test_later_ideas_join_the_ones_that_were_kept(with_baseline):
+    noise = {"name": "n", "expression": 'pl.col("flow_rate").diff()', "rationale": "a guess"}
+    tools.try_features(with_baseline, [ETA, noise])
+    tools.drop_feature(with_baseline, "n")
+    third = {"name": "m", "expression": 'pl.col("motor_power").diff()', "rationale": "a guess"}
+    out = tools.try_features(with_baseline, [third])
+    assert out["table"] == "augmented_2"
+    columns = get_session(with_baseline).tables["augmented_2"].columns
+    assert "eta__mean" in columns and "m__mean" in columns and "n__mean" not in columns
+
+
+def test_one_bad_idea_does_not_cost_the_others(with_baseline):
+    bad = [
+        {"name": "evil", "expression": '__import__("os")', "rationale": "x"},
+        {"name": "silent", "expression": 'pl.col("flow_rate")'},
+    ]
+    out = tools.try_features(with_baseline, [*bad, ETA])
+    assert set(out["rejected"]) == {"evil", "feature 2"}
+    assert [r["feature"] for r in out["scored"]] == ["eta"]
+    assert "None of the features" in tools.try_features(with_baseline, bad)["error"]["message"]
+
+
+def test_features_sent_as_text_are_read(with_baseline):
+    import json
+
+    out = tools.try_features(with_baseline, features=json.dumps([ETA]))
+    assert out["table"] == "augmented_1"
+
+
+def test_trying_needs_a_baseline(opened):
+    assert tools.try_features(opened("efficiency"), [ETA])["error"]["type"] == "OrderError"
+
+
+# ── exclusion and the holdout ────────────────────────────────────────────────
 
 
 def test_an_excluded_channel_has_no_say_in_the_holdout(tmp_path, quick_separability):

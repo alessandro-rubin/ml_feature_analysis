@@ -34,6 +34,7 @@ _REQUIRES = {
     "describe_analysis": "—",
     "seed_builtin_features": "events",
     "preview_feature": "events",
+    "try_features": "table",
     "create_feature": "events",
     "create_aggregator": "session",
     "drop_feature": "session",

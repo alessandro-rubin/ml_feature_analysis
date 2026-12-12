@@ -501,8 +501,8 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
 def exclude_channels(session_id: str, channels: list[str], reason: str) -> dict:
     """Stop using channels that give the answer away or would not be known in time.
 
-    They are not loaded from here on. Tables that contain them and features that read
-    them are removed, so build a new table afterwards.
+    They are not loaded from here on, and features and tables that use them are
+    removed. The table in use is rebuilt without them and characterized again.
 
     Args:
         session_id: From create_session.
@@ -510,7 +510,8 @@ def exclude_channels(session_id: str, channels: list[str], reason: str) -> dict:
         reason: Why they must not be used. Recorded with a saved run.
 
     Returns:
-        Everything excluded so far, and the features and tables that were removed.
+        Everything excluded so far, what was removed, and the first-pass digest of the
+        rebuilt table.
     """
     s = _session(session_id)
     _need_events(s)
@@ -541,19 +542,47 @@ def exclude_channels(session_id: str, channels: list[str], reason: str) -> dict:
         for name, df in s.tables.items()
         if any(c.startswith(tuple(f"{x}__" for x in [*s.excluded, *features])) for c in df.columns)
     ]
+    in_use = s.active_table if s.active_table in tables else None
+    request = _request_for(s, in_use) if in_use else None
     for name in tables:
         del s.tables[name], s.recipes[name]
         s.invalidate_runs(name)
-    if s.active_table in tables:
+    if in_use:
         s.active_table = next(reversed(s.tables), None)
-    return {
+
+    out: dict[str, Any] = {
         "session_id": session_id,
         "excluded_channels": s.excluded,
         "channels_left": left,
-        "features_removed": features,
-        "tables_removed": tables,
-        "next": "materialize a new baseline (feature_names='__all__' includes the stock "
-        "features that are left), then characterize_classes on it",
+        "n_features_removed": len(features),
+        "tables_removed": [name for name in tables if name != in_use],
+    }
+    if request is None:
+        return out
+    rebuilt = materialize(session_id, table_name=in_use, **request)
+    if "error" in rebuilt:
+        return out | {"rebuilt": rebuilt}
+    out["rebuilt"] = {k: rebuilt[k] for k in ("table", "shape")}
+    digest = characterize_classes(session_id, table=in_use)
+    return out | {k: v for k, v in digest.items() if k not in out}
+
+
+def _request_for(s: AgentSession, table: str) -> dict[str, Any]:
+    """Arguments for materialize that build ``table`` again from what is left."""
+    recipe = s.recipes[table]
+    known = recipe["feature_registry"]
+    features = known.names() if recipe["feature_names"] is None else recipe["feature_names"]
+    sources = recipe["sources"]
+    if sources is not None:  # channels and features together, see materialize
+        sources = [c for c in sources if c not in known and c not in s.excluded] or None
+    spec = recipe["spec"]
+    return {
+        "kind": spec.kind,
+        "every": spec.every,
+        "period": spec.period,
+        "sources": sources,
+        "aggregators": recipe["aggregators"],
+        "feature_names": [f for f in features if f in s.features],
     }
 
 
@@ -707,22 +736,23 @@ def search_features(
     classes: list[str] | None = None,
     top_n: int = 8,
 ) -> dict:
-    """Try every ratio and lagged product of two channels, and return the best.
+    """Try every ratio and lagged product of two channels, and return what holds up.
 
-    Brute force for relations you would otherwise have to guess, in one call. It only
-    combines two at a time: when physics suggests three, create the product of two with
-    create_feature and pass that feature in `channels` along with the third.
+    Brute force for relations between two channels. It knows nothing of what they
+    measure and cannot combine three, so an empty result does not mean that the classes
+    look alike. A feature you created can stand in for a channel.
 
     Args:
         session_id: From create_session.
         channels: 2 to 8 raw channels, or features you created. Defaults to all channels.
         lags: Shifts in samples to try for the products. Defaults to 0, 2, 5, 10 and 20.
         classes: Two classes to tell apart. Defaults to every pair, averaged.
-        top_n: How many expressions to return.
+        top_n: How many of the best to check, at most 20.
 
     Returns:
-        Expressions for create_feature, best first. `auc` was measured on half of the
-        assets and `check_auc` on the other half: near 0.5 means the find was luck.
+        Expressions for try_features, best first. They were picked on half of the assets
+        (`auc`) and checked on the other half (`check_auc`). Those that failed the check
+        are only counted: they looked good by luck.
     """
     s = _session(session_id)
     events = _need_events(s)
@@ -742,7 +772,7 @@ def search_features(
             raise ToolError(
                 "InvalidArgument",
                 f"{name!r} is a stock feature.",
-                "Pass raw channels, or features you made with create_feature.",
+                "Pass raw channels, or features you made yourself.",
             )
 
     candidates = explore.pair_expressions(operands, lags)
@@ -780,13 +810,25 @@ def search_features(
         best.setdefault(
             name, {"expression": candidates[name], "best_aggregator": aggregator, **row}
         )
-    return {
+    checked = list(best.values())[: max(1, min(top_n, 20))]
+    rows = [row for row in checked if row.pop("holds") is not False]
+    out: dict[str, Any] = {
         "session_id": session_id,
         "n_tried": len(candidates),
-        "rows": _short(list(best.values())[: max(1, min(top_n, 20))]),
-        "next": "create_feature the ones that have a plausible reason to work and a good "
-        "check_auc, then materialize and score_features.",
+        "n_failed_the_check": len(checked) - len(rows),
+        "rows": _short(rows),
     }
+    if not rows:
+        out["next"] = (
+            "No relation of two channels holds up on the other assets. If the classes "
+            "differ, it is in something else: ask what the channels measure and what "
+            "several of them mean together, and test that with try_features."
+        )
+    elif rows[0]["check_auc"] is None:
+        out["next"] = "Too few assets to check these: treat them as guesses."
+    else:
+        out["next"] = "try_features with the ones that have a plausible reason to work."
+    return out
 
 
 def _short(value: Any) -> Any:
@@ -1063,6 +1105,83 @@ def create_feature(
         "n_features_total": len(s.features.names()),
         "next": "materialize to include it in an analysis table",
     }
+
+
+@tool
+def try_features(
+    session_id: str,
+    features: list[dict],
+    baseline_table: str | None = None,
+    table_name: str | None = None,
+) -> dict:
+    """Test ideas in one call: create the features, build a table with them, score it.
+
+    The quickest way from an idea to evidence. The new table holds the baseline, the
+    features you made earlier and have not dropped, and these.
+
+    Args:
+        session_id: From create_session.
+        features: One object per feature, with the keys `name`, `expression` (Polars, as
+            for create_feature) and `rationale` (why it should separate the classes).
+        baseline_table: The table to extend and compare with. Defaults to "baseline".
+        table_name: Name for the new table. Defaults to the next free "augmented_<n>".
+
+    Returns:
+        The new table's name, its separability against the baseline's, the best AUC and
+        rank of every feature, and what was wrong with those that could not be created.
+    """
+    s = _session(session_id)
+    first = "baseline" if "baseline" in s.tables else next(iter(s.tables), None)
+    base = _need_table(s, baseline_table or first)
+    if not features:
+        raise ToolError("InvalidArgument", "Give at least one feature.")
+    if table_name in s.tables:
+        raise ToolError("DuplicateName", f"Table {table_name!r} exists.", "Pick another name.")
+
+    rejected: dict[str, Any] = {}
+    previews: dict[str, Any] = {}
+    for i, idea in enumerate(features):
+        missing = {"name", "expression", "rationale"} - set(idea if isinstance(idea, dict) else ())
+        if missing:
+            rejected[f"feature {i + 1}"] = f"It lacks {sorted(missing)}."
+            continue
+        made = create_feature(
+            session_id, str(idea["name"]), str(idea["expression"]), str(idea["rationale"])
+        )
+        if "error" in made:
+            rejected[str(idea["name"])] = made["error"]
+        else:
+            keys = ("null_fraction", "n_unique", "min", "max")
+            previews[made["registered"]] = {k: made["preview"].get(k) for k in keys}
+    if not previews:
+        raise ToolError(
+            "InvalidArgument",
+            "None of the features could be created.",
+            "Correct them and call this again.",
+            rejected=rejected,
+        )
+
+    request = _request_for(s, base)
+    mine = [e.name for e in s.ledger if e.kind == "feature" and e.name in s.features]
+    request["feature_names"] = list(dict.fromkeys([*request["feature_names"], *mine]))
+    if table_name is None:
+        n = 1
+        while (table_name := f"augmented_{n}") in s.tables:
+            n += 1
+    built = materialize(session_id, table_name=table_name, **request)
+    if "error" in built:
+        return built
+    out = score_features(session_id, table=table_name, baseline_table=base)
+    for row in out.get("scored", []):
+        row.update(previews.get(row["feature"], {}))
+        row.pop("columns_in_table", None)
+    if rejected:
+        out["rejected"] = rejected
+    out["next"] = (
+        f"{table_name!r} is the active table. drop_feature what did not help, then try "
+        "better ideas, or report."
+    )
+    return out
 
 
 @tool
@@ -1460,8 +1579,8 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
         )
     else:
         digest["next"] = (
-            "Target the weakest pair: preview_feature candidates, create_feature the "
-            "survivors, materialize a new table, then score_features against this one."
+            "Target the weakest pair: think of features that would tell it apart, and "
+            "test them with try_features."
         )
     return digest
 
@@ -1574,8 +1693,8 @@ def score_features(
     wanted = feature_names or invented
     out["scored"] = _per_feature_metrics(s, run, wanted, key)
     out["selection_bias_caution"] = (
-        f"{s.n_previewed} feature(s) were previewed and {s.n_searched} tried by "
-        "search_features this session. Gains measured on "
+        f"This session created {len(invented)} feature(s), previewed {s.n_previewed} and "
+        f"tried {s.n_searched} by search_features. Gains measured on "
         "the same data you selected on are optimistic; p-values here are "
         "permutation-based and folds are asset-grouped, but only confirm_on_holdout "
         "tests genuinely unseen assets."
@@ -1774,6 +1893,7 @@ TOOL_FUNCTIONS: list[Callable[..., dict]] = [
     describe_analysis,
     seed_builtin_features,
     preview_feature,
+    try_features,
     create_feature,
     create_aggregator,
     drop_feature,

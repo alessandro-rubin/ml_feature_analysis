@@ -9,10 +9,12 @@
   never loaded. For MCP clients, set `TESSA_CONTEXT`.
 - **The agent can look at the signals**, not only at one row per event:
   `profile_channels`, `view_series`, `relate_channels` and `search_features`, which
-  tries every ratio and lagged product of two channels and checks the best on other
-  assets. `--prepare` includes the profile.
+  tries every ratio and lagged product of two channels and returns those that hold up
+  on other assets. `--prepare` includes the profile.
+- `try_features` creates features, builds a table with them and scores it in one call.
 - `exclude_channels` removes a channel that gives the answer away, with every feature
-  and table built on it.
+  and table built on it, and redoes the table in use.
+- `tessa-eval run --first-seed N`, to test on other datasets than those used for tuning.
 
 ### Changed
 - Model runs of `tessa-eval` made before this version no longer count, since the

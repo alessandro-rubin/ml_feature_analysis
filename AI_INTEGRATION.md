@@ -309,12 +309,13 @@ rather than a traceback.
 | `profile_channels` | events | `session_id` | See how each channel behaves: range, gaps, smoothness, and differences by class. |
 | `view_series` | events | `session_id`, `channels` | Look at signals over time: the typical course per class, or single events. |
 | `relate_channels` | events | `session_id` | See how channels move together in each class, and which one moves first. |
-| `search_features` | events | `session_id` | Try every ratio and lagged product of two channels, and return the best. |
+| `search_features` | events | `session_id` | Try every ratio and lagged product of two channels, and return what holds up. |
 | `exclude_channels` | events | `session_id`, `channels`, `reason` | Stop using channels that give the answer away or would not be known in time. |
 | `list_capabilities` | session | `session_id` | List what you can currently use: features, aggregators, analyses, and the DSL. |
 | `describe_analysis` | — | `name` | Full parameter list and result frames for one analysis. |
 | `seed_builtin_features` | events | `session_id` | Register stock features (rolling mean/std, first difference, z-score) per channel. |
 | `preview_feature` | events | `session_id`, `expression` | Compile an expression and try it on one event, WITHOUT registering it. |
+| `try_features` | table | `session_id`, `features` | Test ideas in one call: create the features, build a table with them, score it. |
 | `create_feature` | events | `session_id`, `name`, `expression`, `rationale` | Register a new per-sample feature from a Polars expression. |
 | `create_aggregator` | session | `session_id`, `name`, `expression`, `rationale` | Register a new aggregator, which collapses a column to one value per event. |
 | `drop_feature` | session | `session_id`, `name` | Remove a feature or aggregator that did not earn its place. |
@@ -391,19 +392,21 @@ numbers rather than as a plot. They take raw channels, or features the model mad
 | `profile_channels` | How does each channel behave: range, gaps, smooth or noisy, different by class? How often is it sampled? |
 | `view_series` | *When* do the classes differ? The typical course of an event per class, or single events, zoomed in if needed. |
 | `relate_channels` | How do two channels move together, and which one moves first? |
-| `search_features` | Does any ratio or lagged product of two channels separate the classes? |
+| `search_features` | Which ratios and lagged products of two channels separate the classes, also on other assets? |
 
 `profile_channels` also points out two things that make a result look better than it
 is: a channel that takes only a few values and yet separates the classes, which may be
 the label in disguise, and classes whose events differ in length, since minima and
 maxima move with the length alone. `exclude_channels` then removes a channel with
-every feature and table built on it.
+every feature and table built on it, and redoes the table in use and its
+characterization in the same call.
 
 `search_features` tries dozens of expressions, and the best of many looks good by luck.
-It therefore ranks on half of the assets (`auc`) and reports the same feature on the
-other half (`check_auc`): around 0.5 there means that nothing was found. It combines
-two channels at a time. For three, the model supplies the physics: it creates, say,
-`hydraulic_power` from flow and pressure, and searches that against the motor power.
+It therefore picks on half of the assets and checks on the other half, and returns only
+what holds up there, beyond what chance gives with that many events. It used to return
+its best finds with their scores: in our evals the agent then built on weak ones and
+stopped thinking about what the channels measure. An empty result means that no two
+channels tell the classes apart, not that nothing does.
 
 ---
 
@@ -534,6 +537,10 @@ tools, so that they are computed identically every round:
 - **`score_features`** — the keep/drop evidence: separability on the new table
   against the baseline, plus each feature's importance rank and best pairwise AUC.
 
+**`try_features`** goes from ideas to that evidence in one call: it creates the
+features, builds a table with them and scores it. Turns are what a run is short of, and
+going step by step took four of them.
+
 Every invented feature is recorded in a **ledger** with its expression, rationale,
 preview statistics and measured contribution. `save_run` writes the ledger into
 the run manifest, so a saved run records exactly which expressions produced its
@@ -593,7 +600,7 @@ differs between servers is checked before the run, by `local.py`.
 | `expressions.py` | The AST-allowlist expression compiler |
 | `render.py` | JSON/truncation boundary (NaN → `null`, arrays summarized) |
 | `catalog.py` | Analysis catalogue by dataclass introspection + param coercion |
-| `tools.py` | The 25 tool functions |
+| `tools.py` | The 26 tool functions |
 | `background.py` | The context file: what the user knows about the data |
 | `explore.py` | What the signal tools compute |
 | `schemas.py` | Schema derivation + per-provider adapters |
@@ -718,6 +725,11 @@ run takes up to `--max-turns` + 1 requests (10 by default, 16 with `--own-setup`
 Each model run records a fingerprint of the system prompt and the tool
 descriptions; after changing those, earlier runs stay in the file but no longer
 count. A change in what a tool *does* is not detected: use another `--out` then.
+
+**Tuning and testing.** Once you have changed a prompt or a tool because of what some
+runs showed, test the change on others: `--first-seed 5 --seeds 5` takes datasets 5 to
+9. They are new data but the same kinds of task, so a gain still says nothing about
+tasks of another kind.
 
 Three seeds show large differences only. Read the lowest and highest values, not
 just the mean, before calling one model better than another.

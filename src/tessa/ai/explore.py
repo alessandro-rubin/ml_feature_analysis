@@ -350,6 +350,9 @@ def relations(
 # ── trying combinations ──────────────────────────────────────────────────────
 
 SEARCH_LAGS = (0, 2, 5, 10, 20)
+# Standard deviations of the AUC under chance. One candidate in 160 gets this far by
+# luck, so few of the best dozen do.
+BEYOND_LUCK = 2.5
 
 
 def pair_expressions(operands: dict[str, str], lags: Iterable[int] = SEARCH_LAGS) -> dict[str, str]:
@@ -381,7 +384,9 @@ def rank_candidates(
 
     The best of hundreds looks good where it was picked, whatever it is worth. So the
     ranking uses half of the assets (``auc``) and ``check_auc`` is the same column
-    on the other half, with the direction fixed: around 0.5, it was luck.
+    on the other half, with the direction fixed: around 0.5, it was luck. ``holds``
+    says whether ``check_auc`` is beyond what luck gives with that many events, and is
+    ``None`` when there are too few to check.
     """
     assets = sorted(table["asset_id"].unique())
     first = table["asset_id"].is_in(assets[: len(assets) // 2]).to_numpy()
@@ -398,7 +403,7 @@ def rank_candidates(
         values = table[column].cast(pl.Float64).to_numpy().astype(float)
         if not np.isfinite(values).all():
             continue
-        picked, checked = [], []
+        picked, checked, spreads = [], [], []
         for a, b in pairs:
             is_a, is_b = classes == a, classes == b
             score = auc(values[picking & is_a], values[picking & is_b])
@@ -408,12 +413,17 @@ def rank_candidates(
             if checking is not None:
                 again = auc(values[checking & is_a], values[checking & is_b])
                 checked.append(again if score >= 0.5 else 1 - again)
+                n_a, n_b = np.sum(checking & is_a), np.sum(checking & is_b)
+                spreads.append(np.sqrt((n_a + n_b + 1) / (12 * n_a * n_b)))
         if picked:
             rows.append(
                 {
                     "column": column,
                     "auc": float(np.mean(picked)),
                     "check_auc": float(np.mean(checked)) if checked else None,
+                    "holds": bool(np.mean(checked) >= 0.5 + BEYOND_LUCK * np.mean(spreads))
+                    if checked
+                    else None,
                 }
             )
     return sorted(rows, key=lambda r: (-r["auc"], r["column"]))
