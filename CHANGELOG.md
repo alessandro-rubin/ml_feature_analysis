@@ -19,6 +19,44 @@
   shown and, with `tessa-eval judge MODEL`, explanations of channels that are noise.
 - `tessa-eval run --first-seed N`, to test on other datasets than those used for tuning.
 
+### Fixed
+- **`separability` no longer calls random labels separable on a table of windows.** It
+  shuffled labels row by row, although windows of one event are alike. With 24 windows
+  per event and random labels, 25 of 40 datasets came out "separable"; it is 2 of 40
+  now that labels are shuffled one per event. Tables with one row per event give the
+  same results as before.
+- The analyses whose p-values or intervals count rows (`distributions`, `pairwise`,
+  `cluster_validation`, `importance_stability`) warn on a table with several rows per
+  event, and the agent is told.
+- **`lagged_relations` no longer mistakes a difference between assets for a relation.**
+  All rows were correlated as one series, so two independent channels that both run
+  higher on one asset scored 0.998. Rows are now paired within an event (or asset), with
+  its own level taken off, and only over lags below a third of its length.
+- **`lagged_relations` names the right channel as `leading`.** It kept the order of the
+  pair, with a negative `best_lag` when the other one led, and the figure ignored the
+  sign. `best_lag` is now never negative, so the reference can be under `following`.
+- `clustering` and `cluster_validation` run without labels, as the README said. They
+  were skipped.
+- `changepoint` and `lagged_relations` use `Config.asset_col` and leave out numeric
+  label columns. With another asset column, `changepoint` ran all assets together as
+  one series. They warn about a table without timestamps, and `changepoint` counts the
+  series that were too short to examine.
+- `Run.run_all()` works on labelled data: it failed because `pu_learning` has no
+  default for the positive class, and now leaves it out unless given one.
+- `figures_for_run` draws the charts of raw results too; it returned none.
+- Agent tools:
+  - The agent was told to build a `per_sample` table for `changepoint` and
+    `lagged_relations`, which `materialize` refuses. It is now told to use windows, and
+    running them on one row per event is an error instead of "no change found".
+  - A session without labels no longer promises analyses it cannot run, and says what to
+    pass instead. A label table with an empty class column now works, and tools that
+    compare classes say so when there are none.
+  - Events without a class next to labelled ones no longer break `profile_channels`.
+  - `build_events` counts events per asset correctly for names with an underscore.
+  - `materialize` no longer counts timestamps and label columns as features.
+  - `create_feature` refuses the name of a channel or label column, which the feature
+    silently replaced.
+
 ### Changed
 - Model runs of `tessa-eval` made before this version no longer count, since the
   prompt and the tools changed.

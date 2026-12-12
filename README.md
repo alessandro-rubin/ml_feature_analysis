@@ -74,7 +74,8 @@ pip install "asset_loader @ git+ssh://git@github.com/alessandro-rubin/ml_feature
 Optional extras: `boosting` (lightgbm, xgboost), `clustering` (hdbscan,
 umap-learn), `dashboard` (streamlit), `jupyter`, `dev` (pytest, ruff),
 `ai` (OpenAI-compatible agent drivers + MCP server), `ai-anthropic`
-(Claude driver), `all`.
+(Claude driver), `observability` (Langfuse tracing), `all` (everything but the
+dashboard, Jupyter and tracing).
 
 ## Package layout
 
@@ -150,11 +151,14 @@ Windowed and per-sample are opt-in when an analysis needs dynamics.
 
 ### Label handling
 
-All analyses accept:
+`Run` (and the `AnalysisContext` below it) takes:
 
-- `target_col` — which label column is the class (default `class`).
-- `label_filter` — restrict rows to a subset, e.g. `{class: [TP, FP]}`.
-- `stratify_by` — run the analysis per stratum value (e.g. `replacement_type`).
+- `target_col` — which label column is the class. Without it the data counts as
+  unlabelled.
+- `label_filter` — restrict rows to a subset, e.g. `{"class": ["TP", "FP"]}`.
+
+To run an analysis per stratum value (e.g. `replacement_type`), wrap it:
+`Stratified(inner=PairwiseSeparability(), by="replacement_type")`.
 
 "TP vs FP", "TN vs FN vs nominal", and "behavior by replacement type" are
 configuration, not new code paths.
@@ -234,7 +238,14 @@ run.report("outputs/report.html")  # self-contained static HTML
 
 Leave `target_col=None` for fully unsupervised data: label-requiring
 analyses are skipped (with a warning) while anomaly, clustering,
-changepoint, correlation, and relations still run.
+changepoint, correlation, and relations still run. Tables are cut out of the
+recordings by a label table, so data without labels still needs one that names
+time windows: asset, start, end, and an empty class column.
+
+Changepoint and lagged relations follow channels over time: give them a table of
+windows (`WindowSpec.tumbling("1h")`), not one row per event. The per-feature
+p-values (distributions, pairwise) are the other way round: they count rows, so
+they need one row per event, and warn otherwise.
 
 Browse a saved run with the dashboard:
 
@@ -307,7 +318,7 @@ does, when to use it, and how to interpret the output.
 
 ## Status
 
-v0.3. The toolkit covers the full mission scope:
+v0.4. The toolkit covers the full mission scope:
 
 - **Foundation** — `Config`, per-event lazy loader + builder, pluggable
   label sources (Excel), feature/aggregator registries, per-sample /
@@ -342,6 +353,7 @@ ruff check .      # lint
 ```
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `uv sync --all-extras`,
-`ruff check`, `ruff format --check`, and `pytest` on every push. Tests marked
+`ruff check`, `ruff format --check`, and `pytest` on pushes to `master` and on pull
+requests. Tests marked
 `live` call a real model API and are deselected by default, so CI never spends
 money; run them with `pytest -m live`.

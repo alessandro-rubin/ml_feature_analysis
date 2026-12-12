@@ -9,8 +9,9 @@ evolve vs. redesign.
 > order in §10 have landed in full — see [PROGRESS.md](PROGRESS.md) for
 > per-step verification and [CHANGELOG.md](CHANGELOG.md) for the release
 > notes. Illustrative names in the snippets below (e.g. `import pmkit as
-> pm`) are design sketches; the shipped package is `ml_analysis` with the
-> `Run` facade documented in [README.md](README.md).
+> pm`) are design sketches; the shipped package is `tessa` (`ml_analysis` until it
+> was renamed) with the `Run` facade documented in [README.md](README.md). Where
+> a section differs from what was built, a *Shipped* note says so.
 
 ---
 
@@ -121,8 +122,10 @@ events.labels                        # may contain nulls -> semi-supervised
 
 *Not shipped:* there is no `EventTable` class. Labels enter through the
 `LabelSource` protocol (`labels/`, `ExcelLabelSource`) and become per-event
-frames via `Dataset.events(label_table)`. Nullable labels flow through, but
-`healthy_baseline()` and the leakage guard were not built.
+frames via `Dataset.events(label_table)`. Nullable labels flow through, down to a
+class column that is empty throughout, but the table itself is required: nothing cuts
+unlabelled recordings into windows. `healthy_baseline()` and the leakage guard were
+not built.
 
 ### 3.3 `WindowSpec`
 
@@ -169,7 +172,10 @@ to/from config so a run is reproducible from its manifest.
 *Not shipped:* there is no `FeatureSet` object and `@feature` takes no
 `tags`. Its real signature is `@feature(name, deps=())`; selection happens
 through `sources` / `feature_names` / `aggregators` lists passed to
-`materialize` / `to_period`.
+`materialize` / `to_period`. Of the families above only the plain aggregates (mean,
+std, min, max, median, p05, p95, range, IQR) and five per-sample features (rolling
+mean and std, difference, z-score, constant run) are built in; trend, spectral and
+cross-channel features are not.
 
 ### 4.2 Materializer — *one* query, *one* collect
 
@@ -291,6 +297,10 @@ analyses were **not** built.
   (e.g. ruptures/PELT or rolling-stat CUSUM) — surfaces "when did this asset
   start behaving differently".
 
+*Shipped*, with gaps: clusters have silhouette and Hopkins but no stability under
+resampling, and no test against "no groups at all". `changepoint` is a CUSUM whose
+threshold assumes independent samples, so smooth channels raise false alarms.
+
 ### 5.5 Semi-supervised family — *"a few labels, lots of unlabeled"*
 
 - `label_spreading`: propagate sparse labels over a kNN graph of windows;
@@ -369,7 +379,7 @@ run.report("run_2026-06-09/")     # static HTML, all results
 ```
 
 *This snippet is a design sketch.* `Run` and `run.report(...)` are real, but
-the package is `ml_analysis` (not `pmkit`), `Run(table, target_col=..., cfg=
+the package is `tessa` (not `pmkit`), `Run(table, target_col=..., cfg=
 ...)` takes a materialized table (no `EventTable`), results expose `.frames`
 not `.plot()` (use `run.figures()`), and the anomaly baseline parameter is
 `baseline_filter={...}`. The accurate version is in
@@ -382,6 +392,9 @@ not `.plot()` (use `run.figures()`), and the anomaly baseline parameter is
 - Pages: asset browser (raw channels + windows + anomaly score timeline),
   feature explorer (distributions by class, importance ranking),
   separability view (embedding + permutation test), run comparison.
+
+*Shipped:* a browser of saved runs (key figures, charts and tables per analysis). The
+asset browser, feature explorer and run comparison were **not** built.
 
 ### 6.4 Static report
 
@@ -456,6 +469,10 @@ documented in [AI_INTEGRATION.md](AI_INTEGRATION.md).
   reproduces bit-identical rankings.
 - Run manifest written before compute starts; results refuse to load against
   a mismatched manifest without `allow_mismatch=True`.
+
+*Shipped differently:* `Config` is a dataclass. The null policy is an argument of
+`Run`, and CV scheme and estimator defaults are parameters of each analysis. The
+manifest is written with the results, and nothing is checked on loading.
 
 ---
 
