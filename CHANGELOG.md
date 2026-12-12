@@ -121,6 +121,10 @@
   to put slower sources onto the fast grid.
 
 ### Changed
+- **New default agent models.** Groq no longer serves `llama-3.3-70b-versatile`,
+  so `--provider groq` failed; it now uses `openai/gpt-oss-120b`. OpenRouter's
+  default is the free `nvidia/nemotron-3-ultra-550b-a55b:free` instead of a paid
+  model. NVIDIA logs what that model is sent: pass `--model` for private data.
 - The template notebook no longer drops all-null feature columns by hand nor
   switches to `NullPolicy("drop_features")`; with the fixes above the defaults
   keep every event of the example data.

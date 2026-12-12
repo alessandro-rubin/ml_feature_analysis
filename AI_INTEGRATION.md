@@ -15,14 +15,21 @@ them straight from Python with no model at all.
 | Route | Model | Needs |
 |---|---|---|
 | **MCP client** (Claude Desktop, Claude Code, Cline, Zed, …) | whatever the client uses | no API key of your own |
-| **`tessa-agent --provider groq`** (default) | open-weight, via Groq | `GROQ_API_KEY` |
-| **`tessa-agent --provider openrouter`** | any frontier model, Claude included | `OPENROUTER_API_KEY` |
+| **`tessa-agent --provider groq`** (default) | open-weight, via Groq (paid tier) | `GROQ_API_KEY` |
+| **`tessa-agent --provider openrouter`** | a free model, or any other with `--model` | `OPENROUTER_API_KEY` |
 | **`tessa-agent --provider anthropic`** | Claude | `ANTHROPIC_API_KEY` |
 | **`tessa-agent --offline`** | none | nothing |
 
 MCP is a protocol, not a vendor. Running `tessa-mcp` and connecting Claude
 Desktop means *that client's* model drives the tools — so a Claude subscription
 is enough and no API key is involved.
+
+To try it at no cost, use `--provider openrouter`. Its default model is free, at
+50 requests a day (one per turn, so add `--max-turns 15`) or 1,000 once the
+account has bought $10 of credit. **NVIDIA logs what the free model is sent and
+uses it to improve its products: synthetic or public data only.** Groq's free
+tier is too small for this agent, at 8,000 tokens a minute against roughly 5,000
+or more per call.
 
 ### Install
 
