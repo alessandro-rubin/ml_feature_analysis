@@ -56,6 +56,7 @@ def client(monkeypatch):
 @pytest.fixture(autouse=True)
 def _off_by_default(monkeypatch):
     monkeypatch.setattr(tracing, "_client", None)
+    monkeypatch.setattr(tracing, "_variable_read", False)
     monkeypatch.delenv("TESSA_TRACE", raising=False)
 
 
@@ -104,6 +105,15 @@ def test_enable_names_the_missing_variables(monkeypatch):
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     with pytest.raises(RuntimeError, match="LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY"):
         tracing.enable()
+
+
+def test_the_variable_without_credentials_warns_once_and_tools_still_work(monkeypatch, recwarn):
+    monkeypatch.setenv("TESSA_TRACE", "1")
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    for _ in range(2):
+        assert "error" not in tools.describe_analysis("separability")
+    assert [str(w.message)[:13] for w in recwarn] == ["TESSA_TRACE=1"]
 
 
 def test_tools_behave_the_same_with_tracing_off():

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import warnings
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -27,6 +28,7 @@ __all__ = [
 ]
 
 _client: Any = None
+_variable_read = False
 
 
 class _Noop:
@@ -65,8 +67,18 @@ def enable() -> None:
 
 
 def enabled() -> bool:
-    if _client is None and os.environ.get("TESSA_TRACE") == "1":
-        enable()
+    """Whether runs are traced. Reads ``TESSA_TRACE`` once, on first use.
+
+    This runs inside every tool call, and tools never raise: a variable set without
+    its credentials leaves tracing off with one warning.
+    """
+    global _variable_read
+    if _client is None and not _variable_read and os.environ.get("TESSA_TRACE") == "1":
+        _variable_read = True
+        try:
+            enable()
+        except RuntimeError as exc:
+            warnings.warn(f"TESSA_TRACE=1 has no effect. {exc}", stacklevel=2)
     return _client is not None
 
 
