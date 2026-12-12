@@ -174,6 +174,17 @@ def test_turn_cap_still_produces_a_written_deliverable():
     assert backend.tools_last_call == []
 
 
+def test_the_last_turns_are_announced():
+    """Without it, agents went on previewing features until there was no turn to test one."""
+    backend = StubBackend([BackendTurn(tool_calls=[_call(cid="a"), _call(cid="b")])])
+    run_loop(backend, "sys", "go", max_turns=6, max_consecutive_failures=99)
+    batches = [m["content"] for m in backend.seen_messages[-1] if m.get("role") == "tool_batch"]
+    said = ["Turns left" in batch[-1]["payload"] for batch in batches]
+    assert said == [False, True, True, True, True, False]  # none are left after the sixth
+    assert "Turns left: 4." in batches[1][-1]["payload"]
+    assert not any("Turns left" in batch[0]["payload"] for batch in batches)  # once per turn
+
+
 def test_consecutive_failures_stop_a_stuck_model():
     backend = StubBackend([BackendTurn(tool_calls=[_call(name="bogus")], stop_reason="tool_use")])
     result = run_loop(backend, "sys", "go", max_turns=50, max_consecutive_failures=3)

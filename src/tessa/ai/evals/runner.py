@@ -25,6 +25,7 @@ from tessa.ai.background import BACKGROUND_ENV
 from tessa.ai.evals.claims import MIN_REPORT, false_explanations
 from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
 from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
+from tessa.ai.loop import TURNS_LEFT
 from tessa.ai.prompts import system_prompt
 from tessa.ai.schemas import tool_schemas
 from tessa.analysis import holdout_test
@@ -93,8 +94,8 @@ VERDICT = {True: "separable", False: "not separable"}
 
 
 def prompt_version() -> str:
-    """Identifies what the model is told: the system prompt and the tool descriptions."""
-    told = system_prompt() + json.dumps(tool_schemas(), sort_keys=True)
+    """Identifies what the model is told: system prompt, tool descriptions and reminder."""
+    told = system_prompt() + json.dumps(tool_schemas(), sort_keys=True) + TURNS_LEFT
     return hashlib.sha256(told.encode()).hexdigest()[:8]
 
 

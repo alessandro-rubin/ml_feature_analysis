@@ -634,6 +634,8 @@ the model to end with `confirm_on_holdout`.
 
 - Turn cap (default 40). On exceed, one final tool-free turn is requested so a
   capped run still produces a written report.
+- The results of the last four turns before the cap say how many turns are left, and
+  ask for untested ideas to be tested.
 - Consecutive-failure cap (default 5), the guard against a weaker model looping
   on a call it cannot get right.
 - All tool results from one assistant turn are returned together; splitting them
