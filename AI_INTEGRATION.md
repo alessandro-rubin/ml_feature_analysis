@@ -303,6 +303,7 @@ OpenAI path, and duplicated the loop — and the copies drifted apart.
 | `tools.py` | The 20 tool functions |
 | `schemas.py` | Schema derivation + per-provider adapters |
 | `prompts.py` | System prompt and exploration playbook |
+| `prepare.py` | The fixed first steps, run before the model (`--prepare`) |
 | `loop.py` | Provider-neutral agent loop |
 | `backend_openai.py` | Groq / OpenRouter / OpenAI / local |
 | `backend_anthropic.py` | Claude (`claude-opus-5`) |
@@ -311,6 +312,15 @@ OpenAI path, and duplicated the loop — and the copies drifted apart.
 | `evals/` | `tessa-eval`: tasks with known answers, contenders, scoring |
 | `mcp_server.py` | `tessa-mcp` |
 | `demo_data.py` | Synthetic data where aggregates are provably blind |
+
+### Skipping the setup
+
+`tessa-agent --prepare` runs the first steps of the playbook before the model
+starts: session, description, events, stock features, a `baseline` table and its
+characterization. The results go into the first message, which also states the turn
+limit. This saves about 6 turns. If a step fails, the model is told where and
+carries on. No holdout assets are reserved, so leave `--prepare` out if you want
+the model to end with `confirm_on_holdout`.
 
 ### Loop behaviour
 
@@ -358,7 +368,7 @@ known answers, and scores each on assets it never saw:
 
 ```bash
 uv run tessa-eval run raw stock search oracle               # no AI, about 10 minutes
-uv run --env-file .env tessa-eval run openrouter --max-requests 48 --trace
+uv run --env-file .env tessa-eval run openrouter --max-requests 50 --trace
 uv run tessa-eval report
 ```
 
@@ -388,11 +398,18 @@ and the table it would use on new data. That table is rebuilt, trained on the
 visible assets and scored on the hidden ones. Delivering nothing usable scores as
 guessing (0.5). Provider errors are counted separately and are not scored.
 
+**The agent starts from a first analysis.** The setup leaves little to decide and
+would cost a model about 6 turns, so it is run beforehand and the results go into
+the first message. `--own-setup` makes the model do it; those runs are reported
+as a separate contender.
+
 **Running on a free quota.** Results are appended to `outputs/evals/results.jsonl`,
 finished runs are skipped and failed ones retried, so run the same command again
 the next day. `--max-requests` starts no run that could exceed the number given; a
-run takes up to `--max-turns` + 1 requests (16 by default). After changing the
-prompts or the tools, use another `--out` file, or old results will be mixed in.
+run takes up to `--max-turns` + 1 requests (10 by default, 16 with `--own-setup`).
+Each model run records a fingerprint of the system prompt and the tool
+descriptions; after changing those, earlier runs stay in the file but no longer
+count. A change in what a tool *does* is not detected: use another `--out` then.
 
 Three seeds show large differences only. Read the lowest and highest values, not
 just the mean, before calling one model better than another.

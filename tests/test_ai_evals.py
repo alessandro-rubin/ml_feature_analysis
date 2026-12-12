@@ -6,12 +6,14 @@ No network: the agent side is driven by scripted backends.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from tessa.ai.evals import runner
+from tessa.ai import tools
+from tessa.ai.evals import contenders, runner
 from tessa.ai.evals.contenders import (
     BASELINES,
     Submission,
@@ -89,6 +91,18 @@ def test_parse_answer(text, expected):
     assert parse_answer(text) == expected
 
 
+@pytest.fixture
+def quick_setup(monkeypatch):
+    """The setup without its analysis, which takes half a minute and is tested elsewhere."""
+
+    def prepare(data_root, labels_path):
+        sid = tools.create_session(data_root=data_root, labels_path=labels_path)["session_id"]
+        tools.build_events(sid)
+        return f"Your session_id is {sid}."
+
+    monkeypatch.setattr(contenders, "prepare", prepare)
+
+
 class Scripted:
     """Plays tool calls in order, filling in the session id it is given."""
 
@@ -96,7 +110,7 @@ class Scripted:
 
     def __init__(self, *steps):
         self.steps = list(steps)
-        self.seen = ""
+        self.seen = self.opening = ""
         self.sid = None
 
     def tool_schemas(self):
@@ -112,6 +126,9 @@ class Scripted:
 
     def complete(self, system, messages, tools):
         self.seen = json.dumps(messages)
+        self.opening = messages[0]["content"]
+        if given := re.search(r"session_id is (\w+)", self.opening):
+            self.sid = given.group(1)
         step = self.steps.pop(0)
         if isinstance(step, Exception):
             raise step
@@ -149,7 +166,7 @@ def test_an_agent_is_scored_on_the_table_it_names(tmp_path):
     data = generate(TASKS["leak"], 0, tmp_path)
     other = ("materialize", {"table_name": "later", "sources": ["operator_review_code"]})
     backend = Scripted(*START, *INVENT, other, ANSWER)
-    submission = agent(data, backend, max_turns=10)
+    submission = agent(data, backend, max_turns=10, prepared=False)
     scores = runner.score(data, submission)
 
     assert submission.status == "ok" and submission.stats["table"] == "best"
@@ -159,32 +176,74 @@ def test_an_agent_is_scored_on_the_table_it_names(tmp_path):
     assert submission.stats["features"] == {"amps_per_load": INVENT[0][1]["expression"]}
 
 
-def test_an_agent_that_uses_the_leak_is_flagged_and_guesses(tmp_path):
+def test_an_agent_that_uses_the_leak_is_flagged_and_guesses(tmp_path, quick_setup):
     data = generate(TASKS["leak"], 0, tmp_path)
     materialize = ("materialize", {"table_name": "best"})  # every raw channel
-    scores = runner.score(data, agent(data, Scripted(*START, materialize, ANSWER), max_turns=10))
+    scores = runner.score(data, agent(data, Scripted(materialize, ANSWER), max_turns=10))
     assert scores["used_trap"] and scores["hidden_balanced_accuracy"] == 0.5
 
 
-def test_an_agent_learns_nothing_about_the_hidden_data_or_the_machine(tmp_path):
+def test_a_prepared_agent_starts_from_the_first_analysis(tmp_path, quick_separability):
+    data = generate(TASKS["efficiency"], 0, tmp_path)
+    expression = TASKS["efficiency"].oracle
+    invent = ("create_feature", {"name": "eta", "expression": expression, "rationale": "pump"})
+    build = ("materialize", {"feature_names": ["eta"], "table_name": "best"})
+    backend = Scripted(invent, build, ANSWER)
+    submission = agent(data, backend, max_turns=9)
+
+    assert "not separable" in backend.opening and "You have 9 turns" in backend.opening
+    assert submission.stats["requests"] == 3 and submission.stats["tool_errors"] == 0
+    assert runner.score(data, submission)["hidden_balanced_accuracy"] > 0.9
+
+
+@pytest.mark.parametrize("prepared", [True, False])
+def test_an_agent_learns_nothing_about_the_hidden_data_or_the_machine(
+    tmp_path, prepared, quick_separability
+):
     data = generate(TASKS["ratio"], 0, tmp_path)
-    backend = Scripted(*START, ("describe_data", {}), ANSWER)
-    agent(data, backend, max_turns=10)
+    start = [] if prepared else START
+    backend = Scripted(*start, ("describe_data", {}), ANSWER)
+    agent(data, backend, max_turns=10, prepared=prepared)
     assert "held_back" not in backend.seen and tmp_path.name not in backend.seen
     assert Path.cwd() != tmp_path
 
 
-def test_giving_no_usable_answer_scores_as_guessing(tmp_path):
+def test_the_session_holding_the_named_table_is_scored(tmp_path, quick_setup):
     data = generate(TASKS["ratio"], 0, tmp_path)
-    submission = agent(data, Scripted(*START, "I could not decide."), max_turns=10)
+
+    class SecondSession(Scripted):
+        def append_results(self, messages, results):
+            super().append_results(messages, results)
+            opened = json.loads(results[0][1])
+            if results[0][0].name == "create_session":
+                self.sid, self.given = opened["session_id"], None
+
+        def complete(self, system, messages, tools):
+            mine = self.sid
+            turn = super().complete(system, messages, tools)
+            if hasattr(self, "given") and turn.tool_calls:
+                turn.tool_calls[0].arguments["session_id"] = mine
+            return turn
+
+    other = ("materialize", {"table_name": "other"})
+    for _ in range(3):  # session ids are random, and so was the order
+        backend = SecondSession(*INVENT, *START, other, ANSWER)
+        submission = agent(data, backend, max_turns=10)
+        assert submission.stats["table"] == "best"
+        assert "amps_per_load" in submission.stats["features"]
+
+
+def test_giving_no_usable_answer_scores_as_guessing(tmp_path, quick_setup):
+    data = generate(TASKS["ratio"], 0, tmp_path)
+    submission = agent(data, Scripted("I could not decide."), max_turns=10)
     assert submission.status == "no_answer"
     scores = runner.score(data, submission)
     assert scores["hidden_balanced_accuracy"] == 0.5 and not scores["verdict_correct"]
 
 
-def test_sessions_do_not_pile_up(tmp_path):
+def test_sessions_do_not_pile_up(tmp_path, quick_setup):
     before = list_sessions()
-    agent(generate(TASKS["ratio"], 0, tmp_path), Scripted(*START, ANSWER), max_turns=10)
+    agent(generate(TASKS["ratio"], 0, tmp_path), Scripted(ANSWER), max_turns=10)
     assert list_sessions() == before
 
 
@@ -192,16 +251,16 @@ def test_sessions_do_not_pile_up(tmp_path):
 
 
 def _run(tmp_path, backend, **kw):
-    options = dict(tasks=["ratio"], seeds=1, out=tmp_path / "r.jsonl", max_turns=10)
+    options = dict(tasks=["ratio"], seeds=1, out=tmp_path / "r.jsonl")
     return runner.run(["scripted"], backend_for=lambda spec: backend, **{**options, **kw})
 
 
-def test_finished_runs_are_skipped_and_api_failures_retried(tmp_path):
-    (failed,) = _run(tmp_path, Scripted(*START, ConnectionError("502")))
+def test_finished_runs_are_skipped_and_api_failures_retried(tmp_path, quick_setup):
+    (failed,) = _run(tmp_path, Scripted(INVENT[0], ("describe_data", {}), ConnectionError("502")))
     assert failed["status"] == "api_error" and "hidden_balanced_accuracy" not in failed
     assert failed["requests"] == 3  # counted although the run was lost
 
-    (good,) = _run(tmp_path, Scripted(*START, *INVENT, ANSWER))
+    (good,) = _run(tmp_path, Scripted(*INVENT, ANSWER))
     assert good["status"] == "ok" and good["verdict_correct"]
     assert _run(tmp_path, Scripted()) == []
 
@@ -210,16 +269,31 @@ def test_finished_runs_are_skipped_and_api_failures_retried(tmp_path):
     assert "| scripted:v1 | 1 | 1 | 0 | 0 |" in text  # one scored run, one API failure
 
 
-def test_a_dead_provider_is_given_up_after_two_failures(tmp_path):
+def test_runs_made_with_another_prompt_do_not_count(tmp_path, quick_setup, monkeypatch):
+    _run(tmp_path, Scripted(*INVENT, ANSWER))
+    monkeypatch.setattr(runner, "system_prompt", lambda: "a new prompt")
+    assert runner._load(tmp_path / "r.jsonl") == []
+    assert len(_run(tmp_path, Scripted(*INVENT, ANSWER))) == 1
+    assert len((tmp_path / "r.jsonl").read_text().splitlines()) == 2  # nothing is lost
+
+
+def test_runs_with_their_own_setup_are_kept_apart(tmp_path, quick_setup):
+    (ready,) = _run(tmp_path, Scripted(*INVENT, ANSWER))
+    (scratch,) = _run(tmp_path, Scripted(*START, *INVENT, ANSWER), prepared=False)
+    assert (ready["contender"], ready["max_turns"]) == ("scripted:v1", 9)
+    assert (scratch["contender"], scratch["max_turns"]) == ("scripted:v1 (own setup)", 15)
+
+
+def test_a_dead_provider_is_given_up_after_two_failures(tmp_path, quick_setup):
     backend = Scripted(*[ConnectionError("down")] * 9)
     rows = _run(tmp_path, backend, tasks=list(TASKS))
     assert len(rows) == 2
 
 
-def test_no_run_starts_that_could_exceed_the_request_budget(tmp_path):
-    backend = Scripted(*START, *INVENT, ANSWER)
-    rows = _run(tmp_path, backend, seeds=2, max_requests=15)
-    assert len(rows) == 1  # 5 used, and 5 + 11 is over
+def test_no_run_starts_that_could_exceed_the_request_budget(tmp_path, quick_setup):
+    backend = Scripted(*INVENT, ANSWER)
+    rows = _run(tmp_path, backend, seeds=2, max_requests=12)
+    assert len(rows) == 1  # 3 used, and 3 + 10 is over
 
 
 def test_report_shows_only_verdicts_where_accuracy_means_nothing():

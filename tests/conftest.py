@@ -30,3 +30,14 @@ def synthetic_root(_synthetic) -> Path:
 def synthetic_labels(_synthetic) -> Path:
     """Label table for the synthetic data."""
     return _synthetic[1]
+
+
+@pytest.fixture
+def quick_separability(monkeypatch):
+    """Fewer permutations by default, for tests that are not about the statistics."""
+    from tessa.analysis import SeparabilityTest
+
+    init = SeparabilityTest.__init__
+    defaults = tuple(30 if d == 200 else d for d in init.__defaults__)
+    assert defaults != init.__defaults__, "n_permutations no longer defaults to 200"
+    monkeypatch.setattr(init, "__defaults__", defaults)

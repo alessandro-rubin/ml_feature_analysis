@@ -2,12 +2,14 @@
 
 Results are appended to a JSONL file, one line per run, and a run already in it is
 skipped. A free model's daily quota therefore only means running the same command
-again tomorrow. Point ``--out`` elsewhere after changing the prompts or the tools.
+again tomorrow. Model runs made with another prompt or other tool descriptions are
+kept in the file but neither reported nor counted as done.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import tempfile
@@ -19,11 +21,15 @@ from typing import Any, Callable
 from tessa.ai import tracing
 from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
 from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
+from tessa.ai.prompts import system_prompt
+from tessa.ai.schemas import tool_schemas
 from tessa.analysis import holdout_test
 
 __all__ = ["main", "report", "run", "score"]
 
 DEFAULT_OUT = Path("outputs/evals/results.jsonl")
+# The setup takes a model about 6 turns, so both leave the same room for the rest.
+TURNS_PREPARED, TURNS_FROM_SCRATCH = 9, 15
 CHANCE = 0.5
 
 
@@ -82,11 +88,19 @@ VERDICT = {True: "separable", False: "not separable"}
 # ── running ──────────────────────────────────────────────────────────────────
 
 
+def prompt_version() -> str:
+    """Identifies what the model is told: the system prompt and the tool descriptions."""
+    told = system_prompt() + json.dumps(tool_schemas(), sort_keys=True)
+    return hashlib.sha256(told.encode()).hexdigest()[:8]
+
+
 def _load(path: Path) -> list[dict[str, Any]]:
+    """The rows that can be compared with a run made now."""
     if not path.exists():
         return []
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
-    return [r for r in rows if r["suite"] == SUITE]
+    current = prompt_version()
+    return [r for r in rows if r["suite"] == SUITE and r.get("prompt", current) == current]
 
 
 def _backend(spec: str) -> Any:
@@ -106,11 +120,13 @@ def run(
     tasks: list[str],
     seeds: int,
     out: Path = DEFAULT_OUT,
-    max_turns: int = 15,
+    max_turns: int | None = None,
     max_requests: int | None = None,
+    prepared: bool = True,
     backend_for: Callable[[str], Any] = _backend,
 ) -> list[dict[str, Any]]:
     """Run what is missing from ``out`` and append it. Returns the new rows."""
+    max_turns = max_turns or (TURNS_PREPARED if prepared else TURNS_FROM_SCRATCH)
     done = {
         (r["contender"], r["task"], r["seed"]) for r in _load(out) if r["status"] != "api_error"
     }
@@ -120,6 +136,8 @@ def run(
     for spec in contenders:
         backend = None if spec in BASELINES else backend_for(spec)
         name = spec if backend is None else f"{backend.name}:{backend.model}"
+        if backend is not None and not prepared:
+            name += " (own setup)"  # a different question, so never mixed with the rest
         failures = 0
         # Seeds outside: a quota that runs out still leaves every task tried once.
         for seed in range(seeds):
@@ -133,7 +151,7 @@ def run(
                     if spent + max_turns + 1 > max_requests:
                         print(f"  {name} {task} #{seed}: left for later, request budget reached")
                         continue
-                row = _run_one(name, backend, task, seed, max_turns)
+                row = _run_one(name, backend, task, seed, max_turns, prepared)
                 spent += row.get("requests", 0)
                 failures = failures + 1 if row["status"] == "api_error" else 0
                 with out.open("a", encoding="utf-8") as f:
@@ -143,10 +161,12 @@ def run(
     return rows
 
 
-def _run_one(name: str, backend: Any, task: str, seed: int, max_turns: int) -> dict[str, Any]:
+def _run_one(
+    name: str, backend: Any, task: str, seed: int, max_turns: int, prepared: bool
+) -> dict[str, Any]:
     row: dict[str, Any] = {"suite": SUITE, "contender": name, "task": task, "seed": seed}
     if backend is not None:
-        row["max_turns"] = max_turns
+        row |= {"max_turns": max_turns, "prompt": prompt_version()}
     # Windows keeps memory-mapped parquet files open a little longer than we do.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         data = generate(TASKS[task], seed, Path(tmp))
@@ -156,13 +176,14 @@ def _run_one(name: str, backend: Any, task: str, seed: int, max_turns: int) -> d
             data.task.goal,
             name="solve-eval-task",
             tags=["eval"],
-            metadata={"contender": name, "task": task, "seed": str(seed), "suite": str(SUITE)},
+            metadata={"contender": name, "task": task, "seed": str(seed), "suite": str(SUITE)}
+            | ({"prompt": row["prompt"]} if "prompt" in row else {}),
         ) as root:
             started = time.perf_counter()
             if backend is None:
                 submission = BASELINES[name](data)
             else:
-                submission = agent(data, backend, max_turns)
+                submission = agent(data, backend, max_turns, prepared)
             row["seconds"] = round(time.perf_counter() - started, 1)
             row |= {"status": submission.status, "verdict": submission.verdict, **submission.stats}
             scores = score(data, submission)
@@ -259,7 +280,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     running.add_argument("--tasks", nargs="+", choices=list(TASKS), default=list(TASKS))
     running.add_argument("--seeds", type=int, default=3, help="Fresh datasets per task")
-    running.add_argument("--max-turns", type=int, default=15)
+    running.add_argument(
+        "--max-turns",
+        type=int,
+        help=f"Default {TURNS_PREPARED}, or {TURNS_FROM_SCRATCH} with --own-setup",
+    )
+    running.add_argument(
+        "--own-setup",
+        action="store_true",
+        help="Let the model do the setup itself instead of starting from a first analysis",
+    )
     running.add_argument(
         "--max-requests",
         type=int,
@@ -276,7 +306,13 @@ def main(argv: list[str] | None = None) -> int:
             if args.trace:
                 tracing.enable()
             run(
-                args.contenders, args.tasks, args.seeds, args.out, args.max_turns, args.max_requests
+                args.contenders,
+                args.tasks,
+                args.seeds,
+                args.out,
+                args.max_turns,
+                args.max_requests,
+                prepared=not args.own_setup,
             )
         except RuntimeError as exc:  # a missing key or package, with its remedy
             print(f"\n{exc}\n", file=sys.stderr)

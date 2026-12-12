@@ -83,6 +83,9 @@
   covers bars when every composite score is high.
 
 ### Added
+- **`tessa-agent --prepare`** runs the setup and a first analysis before the model
+  starts and tells it the turn limit, which saves about 6 turns. `tessa-eval` does
+  this by default (`--own-setup` turns it off), so a run takes 9 turns, not 15.
 - **`tessa-eval`: does the agent beat pipelines without AI?** Six synthetic tasks
   with known answers, scored in code on hidden assets; four contenders that need no
   model (raw aggregates, stock features, a brute-force feature search, the known

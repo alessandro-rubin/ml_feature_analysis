@@ -1,0 +1,65 @@
+"""The steps every exploration starts with, run before the model is asked anything.
+
+Opening a session, describing the data, building the events, and characterizing a
+first table leave little to decide, yet cost a model one turn each, about six in
+all. :func:`prepare` takes them over and reports the results as text for the first
+message. Plain text rather than made-up tool calls: it works for every provider.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from tessa.ai import tools, tracing
+
+__all__ = ["prepare"]
+
+TABLE = "baseline"
+
+
+def prepare(data_root: str, labels_path: str | None) -> str:
+    """Run the fixed first steps and describe what they found.
+
+    A step that fails ends the setup, and the text says where, so the model can
+    carry on from there. A table too wide with the stock features is built from the
+    raw channels alone.
+    """
+    session_id: str | None = None
+    results: list[str] = []
+
+    def step(name: str, **arguments: Any) -> dict[str, Any]:
+        if session_id is not None:
+            arguments["session_id"] = session_id
+        payload = tools.call_tool(name, arguments)
+        # The hints on what to call next are about steps that are done here.
+        shown = {k: v for k, v in payload.items() if k not in ("session_id", "next")}
+        results.append(f"{name}: {json.dumps(shown, default=str)}")
+        return payload
+
+    def run() -> bool:
+        nonlocal session_id
+        created = step("create_session", data_root=data_root, labels_path=labels_path)
+        session_id = created.get("session_id")
+        if "error" in created:
+            return False
+        for name in ("describe_data", "build_events", "seed_builtin_features"):
+            if "error" in step(name):
+                return False
+        table = step("materialize", table_name=TABLE, feature_names="__all__")
+        if table.get("error", {}).get("type") == "BudgetError":
+            table = step("materialize", table_name=TABLE)
+        return "error" not in table and "error" not in step("characterize_classes", table=TABLE)
+
+    with tracing.observe("prepare-baseline", as_type="chain") as obs:
+        complete = run()
+        obs.update(output=results)
+
+    session = f" Your session_id is {session_id}." if session_id else ""
+    if complete:
+        head = f"Steps 1 to 5 of the playbook are done; do not repeat them.{session}"
+        tail = f'The active table is "{TABLE}". Continue with step 6.'
+    else:
+        head = f"The setup was started for you but did not finish.{session}"
+        tail = "Carry on from the step that failed."
+    return "\n\n".join([head + " Results:", *results, tail])

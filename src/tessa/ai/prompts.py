@@ -135,13 +135,26 @@ def system_prompt() -> str:
     )
 
 
-def opening_message(goal: str, data_root: str, labels_path: str | None) -> str:
-    """The first user turn. Everything volatile lives here, after the cache breakpoint."""
+def opening_message(
+    goal: str,
+    data_root: str,
+    labels_path: str | None,
+    prepared: str | None = None,
+    max_turns: int | None = None,
+) -> str:
+    """The first user turn. Everything volatile lives here, after the cache breakpoint.
+
+    ``prepared`` is the text from :func:`tessa.ai.prepare.prepare`, when the setup was
+    run beforehand; ``max_turns`` tells the model how far it can plan.
+    """
     lines = [f"Data root: {data_root}"]
     if labels_path:
         lines.append(f"Labels file: {labels_path}")
     lines.append("")
     lines.append(f"Goal: {goal}")
     lines.append("")
-    lines.append("Start by creating a session and describing the data.")
+    if max_turns is not None:
+        lines.append(f"You have {max_turns} turns, so leave enough to test what you invent.")
+        lines.append("")
+    lines.append(prepared or "Start by creating a session and describing the data.")
     return "\n".join(lines)

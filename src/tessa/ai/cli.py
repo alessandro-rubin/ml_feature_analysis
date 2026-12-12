@@ -21,6 +21,7 @@ from typing import Any
 
 from tessa.ai import tools, tracing
 from tessa.ai.loop import run_loop
+from tessa.ai.prepare import prepare
 from tessa.ai.prompts import opening_message, system_prompt
 
 __all__ = ["main", "run_offline_script"]
@@ -205,6 +206,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Run a fixed tool script with no model. Verifies the install for free.",
     )
     parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="Run the setup and a first analysis before the model starts, saving it about "
+        "6 turns. No holdout assets are reserved.",
+    )
+    parser.add_argument(
         "--trace",
         action="store_true",
         help="Send prompts, tool calls and results to Langfuse (needs LANGFUSE_* variables).",
@@ -243,10 +250,17 @@ def main(argv: list[str] | None = None) -> int:
     print(_RULE)
 
     with tracing.run_trace(backend.name, backend.model, args.goal) as root:
+        if args.prepare:
+            prepared = prepare(args.data_root, args.labels)
+            opening = opening_message(
+                args.goal, args.data_root, args.labels, prepared, args.max_turns
+            )
+        else:
+            opening = opening_message(args.goal, args.data_root, args.labels)
         result = run_loop(
             backend,
             system_prompt(),
-            opening_message(args.goal, args.data_root, args.labels),
+            opening,
             max_turns=args.max_turns,
             on_event=_on_event(args.verbose),
         )

@@ -28,6 +28,7 @@ from tessa.ai import tracing
 from tessa.ai.evals.tasks import Dataset
 from tessa.ai.expressions import compile_feature_expression
 from tessa.ai.loop import BackendTurn, run_loop
+from tessa.ai.prepare import prepare
 from tessa.ai.prompts import opening_message, system_prompt
 from tessa.ai.session import drop_session, get_session, list_sessions
 from tessa.analysis import AnalysisContext, SeparabilityTest, holdout_test
@@ -236,8 +237,11 @@ def parse_answer(text: str) -> dict[str, Any]:
     return answer if isinstance(answer, dict) else {}
 
 
-def agent(data: Dataset, backend: Any, max_turns: int) -> Submission:
-    """Let a model explore the visible data with the tools it has in ``tessa-agent``."""
+def agent(data: Dataset, backend: Any, max_turns: int, prepared: bool = True) -> Submission:
+    """Let a model explore the visible data with the tools it has in ``tessa-agent``.
+
+    With ``prepared``, it starts from the first analysis instead of an empty session.
+    """
     metered = _Metered(backend)
     calls = {"tool_calls": 0, "tool_errors": 0}
     failure: list[str] = []
@@ -254,7 +258,9 @@ def agent(data: Dataset, backend: Any, max_turns: int) -> Submission:
     # Relative paths: nothing hints at the hidden data next door, and traces
     # carry no home directory. Reports the model writes land here as well.
     with chdir(data.visible_root.parent):
-        opening = opening_message(data.task.goal + _ANSWER, "data", "data/labels.parquet")
+        where = ("data", "data/labels.parquet")
+        setup = (prepare(*where), max_turns) if prepared else ()
+        opening = opening_message(data.task.goal + _ANSWER, *where, *setup)
         try:
             result = run_loop(
                 metered, system_prompt(), opening, max_turns=max_turns, on_event=on_event
@@ -278,17 +284,20 @@ def agent(data: Dataset, backend: Any, max_turns: int) -> Submission:
             **calls,
         },
     )
+    # A model may open a second session: take the one holding the table it names,
+    # and the latest if that does not settle it.
+    named = [s for s in ours if answer.get("table") in s.recipes]
+    usable = named or [s for s in ours if s.active_table is not None]
+    if usable:
+        session = max(usable, key=lambda s: s.created_at)
+        table = answer["table"] if named else session.active_table
+        submission.recipe = session.recipes[table]
+        submission.columns = session.event_columns
+        submission.stats["table"] = table
+        submission.stats["features"] = {
+            e.name: e.expression for e in session.ledger if e.kind != "builtin"
+        }
     for session in ours:
-        table = answer.get("table")
-        if table not in session.recipes:
-            table = session.active_table
-        if table is not None:
-            submission.recipe = session.recipes[table]
-            submission.columns = session.event_columns
-            submission.stats["table"] = table
-            submission.stats["features"] = {
-                e.name: e.expression for e in session.ledger if e.kind != "builtin"
-            }
         drop_session(session.session_id)
 
     if failure:
