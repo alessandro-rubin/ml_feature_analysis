@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- **The `materialize` tool keeps requested features when `sources` is given.**
+  With both `sources` and `feature_names`, the features were left out of the
+  table without a warning while the ledger listed them as included, so an agent
+  could conclude that its feature did not help.
 - **`confirm_on_holdout` now tests whether the finding carries over.** It
   cross-validated *within* the held-out assets, refitting on them, so it could
   pass even when the classes looked the opposite way round there. It also used

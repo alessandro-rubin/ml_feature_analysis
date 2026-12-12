@@ -711,7 +711,8 @@ def materialize(
     Args:
         session_id: From create_session.
         kind: "event" (one row per event), "tumbling" or "sliding".
-        sources: Channels to aggregate. Defaults to all numeric columns.
+        sources: Raw channels to aggregate, besides the features in feature_names.
+            Defaults to all numeric columns.
         aggregators: e.g. ["mean", "std", "min", "max"]. Defaults to those four.
         feature_names: Derived features to include, or "__all__" for all of them.
         every: Window stride for tumbling/sliding windows, e.g. "1h".
@@ -742,6 +743,15 @@ def materialize(
         resolved_features = list(feature_names)
         feature_count = len(resolved_features)
 
+    if sources:
+        # Here `sources` means raw channels, but the materializers read it as every
+        # column to aggregate: left out of it, a requested feature is dropped silently.
+        wanted = s.features.names() if resolved_features is None else resolved_features
+        sources = [c for c in sources if c not in wanted]
+        to_aggregate: list[str] | None = [*sources, *wanted]
+    else:
+        sources = to_aggregate = None
+
     aggs = aggregators or ["mean", "std", "min", "max"]
     unknown_aggs = [a for a in aggs if a not in s.aggregators]
     if unknown_aggs:
@@ -756,7 +766,7 @@ def materialize(
     label_like.update(getattr(events, "label_cols", ()))
     n_sources = (
         len(sources)
-        if sources
+        if sources is not None
         else sum(
             1
             for n in schema.names()
@@ -792,7 +802,7 @@ def materialize(
 
     recipe: dict[str, Any] = dict(
         spec=spec,
-        sources=sources,
+        sources=to_aggregate,
         aggregators=aggs,
         feature_names=resolved_features,
         feature_registry=s.features.copy(),

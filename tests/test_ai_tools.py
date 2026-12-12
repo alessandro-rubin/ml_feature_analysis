@@ -405,6 +405,24 @@ def test_all_features_can_be_requested_in_any_form(built, sent):
     assert "vibration__diff1__mean" in out["columns_sample"]
 
 
+@pytest.mark.parametrize("feature_names", [["vibration__jerk"], "__all__"])
+def test_narrowing_the_sources_keeps_the_requested_features(built, feature_names):
+    """The feature used to vanish while the ledger said it was in the table."""
+    _ok(
+        tools.create_feature(
+            built, "vibration__jerk", 'pl.col("vibration").diff().abs()', rationale="ordering"
+        )
+    )
+    for sources in (["vibration"], ["vibration", "vibration__jerk"]):
+        out = _ok(
+            tools.materialize(
+                built, sources=sources, aggregators=["mean"], feature_names=feature_names
+            )
+        )
+        means = [c for c in out["columns_sample"] if c.endswith("__mean")]
+        assert sorted(means) == ["vibration__jerk__mean", "vibration__mean"]
+
+
 def test_an_unknown_feature_sent_as_text_is_named_whole(built):
     err = tools.materialize(built, feature_names='["nope"]')["error"]
     assert "['nope']" in err["message"]
