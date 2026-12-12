@@ -55,6 +55,10 @@ from tessa.features.windows import WindowSpec, materialize as materialize_frames
 from tessa.results.store import ResultStore
 
 MAX_COLUMNS = 400
+
+# Best single-feature AUC of a class pair: from here on it separates the pair, or
+# at least helps. Below, the pair looks alike under the current features.
+SEPARATES, HELPS = 0.95, 0.75
 MAX_PREVIEW_ROWS = 5000
 
 _BUILTIN_KINDS = {
@@ -1030,13 +1034,7 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
     key = _need_table(s, table)
     run = s.run_for(key)
     digest: dict[str, Any] = {"session_id": session_id, "table": key}
-    skipped: list[str] = []
-
-    for name in ("distributions", "importance", "pairwise", "separability"):
-        try:
-            run.run(name)
-        except Exception as exc:
-            skipped.append(f"{name}: {type(exc).__name__}: {exc}")
+    skipped = _run_all(run, ("distributions", "importance", "pairwise", "separability"))
     if skipped:
         digest["skipped"] = skipped
 
@@ -1055,12 +1053,29 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
                 columns=["feature", *keep] if keep else None,
             )["rows"]
 
-    digest["weakest_pair"] = _weakest_pair(run)
-    digest["next"] = (
-        "Target the weakest pair: preview_feature candidates, create_feature the "
-        "survivors, materialize a new table, then score_features against this one."
-    )
+    weakest = digest["weakest_pair"] = _weakest_pair(run)
+    if (weakest.get("best_feature_auc") or 0) >= SEPARATES:
+        digest["next"] = (
+            "Every pair is already separated by a single feature, so new ones have little "
+            "to add. Look at the top features with get_result, then report."
+        )
+    else:
+        digest["next"] = (
+            "Target the weakest pair: preview_feature candidates, create_feature the "
+            "survivors, materialize a new table, then score_features against this one."
+        )
     return digest
+
+
+def _run_all(run, names: tuple[str, ...]) -> list[str]:
+    """Run each analysis, returning what failed and why: one must not cost the others."""
+    failed = []
+    for name in names:
+        try:
+            run.run(name)
+        except Exception as exc:
+            failed.append(f"{name}: {type(exc).__name__}: {exc}")
+    return failed
 
 
 def _separability_summary(run) -> dict[str, Any]:
@@ -1083,12 +1098,22 @@ def _weakest_pair(run) -> dict[str, Any]:
     if best.empty:
         return {}
     worst = best.loc[best["auc"].idxmin()]
+    if worst["auc"] >= SEPARATES:
+        interpretation = "Even the hardest pair is separated by a single feature."
+    elif worst["auc"] >= HELPS:
+        interpretation = (
+            "Some features separate this pair in part; a new feature aimed at it could add to them."
+        )
+    else:
+        interpretation = (
+            "No single feature separates this pair well; it is the most promising "
+            "target for a new feature."
+        )
     return {
         "class_a": str(worst["class_a"]),
         "class_b": str(worst["class_b"]),
         "best_feature_auc": render.jsonable(worst["auc"]),
-        "interpretation": "No single feature separates this pair well; it is the "
-        "most promising target for a new feature.",
+        "interpretation": interpretation,
     }
 
 
@@ -1121,26 +1146,21 @@ def score_features(
     s = _session(session_id)
     key = _need_table(s, table)
     run = s.run_for(key)
-    for name in ("separability", "importance", "pairwise"):
-        try:
-            run.run(name)
-        except Exception:
-            pass
-
+    skipped = _run_all(run, ("separability", "importance", "pairwise"))
     current = _separability_summary(run)
     out: dict[str, Any] = {
         "session_id": session_id,
         "table": key,
         "separability": current,
     }
+    if skipped:
+        out["skipped"] = skipped
 
     if baseline_table:
         base_key = _need_table(s, baseline_table)
         base_run = s.run_for(base_key)
-        try:
-            base_run.run("separability")
-        except Exception:
-            pass
+        if failed := _run_all(base_run, ("separability",)):
+            out["baseline_skipped"] = failed
         base = _separability_summary(base_run)
         out["baseline_table"] = base_key
         out["baseline_separability"] = base

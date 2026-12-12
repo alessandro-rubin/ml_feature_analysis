@@ -3,6 +3,11 @@
 ## Unreleased
 
 ### Fixed
+- **`characterize_classes` no longer misreads its own evidence.** It told the agent
+  that no single feature separates the weakest pair, and to invent more, even when
+  one separated it perfectly.
+- `score_features` reports an analysis that failed under `skipped`, like
+  `characterize_classes`, instead of returning an empty result without a reason.
 - **A feature expression can no longer hang the process with constants.** Python
   computed `9**9**9` or `"a" * 10**10` while building the expression, before the
   preview or any budget applied. Such constants are now rejected.

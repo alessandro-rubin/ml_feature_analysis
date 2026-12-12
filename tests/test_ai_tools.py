@@ -6,12 +6,15 @@ This is the offline proof that an AI-authored feature reaches the analyses.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from tessa.ai import tools
 from tessa.ai.demo_data import generate
 from tessa.ai.session import drop_session
+from tessa.run import Run
 
 
 def _ok(payload: dict) -> dict:
@@ -431,6 +434,35 @@ def test_every_tool_has_a_docstring_with_args_and_returns():
         params = [p for p in tools.inspect.signature(fn).parameters]
         if params:
             assert "Args:" in doc, fn.__name__
+
+
+@pytest.mark.parametrize(
+    "auc,says", [(1.0, "separated by a single"), (0.8, "in part"), (0.6, "No single feature")]
+)
+def test_the_advice_fits_the_evidence(auc, says):
+    """It used to say that nothing separates the pair, whatever the AUC."""
+    pairs = pd.DataFrame(
+        {"class_a": ["x", "x"], "class_b": ["y", "y"], "auc": [0.5, auc], "feature": ["f", "g"]}
+    )
+    run = SimpleNamespace(ctx=SimpleNamespace(results={"pairwise": {"pairs_long": pairs}}))
+    pair = tools._weakest_pair(run)
+    assert pair["best_feature_auc"] == auc and says in pair["interpretation"]
+
+
+def test_score_features_says_which_analysis_failed(built, monkeypatch):
+    _ok(tools.materialize(built))
+    _ok(tools.materialize(built, table_name="other"))
+    real = Run.run
+
+    def run(self, name, **kwargs):
+        if name == "separability":
+            raise ValueError("simulated")
+        return real(self, name, **kwargs)
+
+    monkeypatch.setattr(Run, "run", run)
+    out = _ok(tools.score_features(built, table="other", baseline_table="baseline"))
+    assert out["skipped"] == ["separability: ValueError: simulated"]
+    assert out["baseline_skipped"] == out["skipped"]
 
 
 # ── lists sent as text ───────────────────────────────────────────────────────
