@@ -7,12 +7,19 @@ on:
 
 jobs:
   test:
+    name: test (Python ${{ matrix.python || 'from .python-version' }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Empty: the version in .python-version, as used for development.
+        # 3.11: the oldest one that pyproject.toml promises to support.
+        python: ["", "3.11"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python }}
       - name: Install
         run: uv sync --all-extras
       - name: Lint
