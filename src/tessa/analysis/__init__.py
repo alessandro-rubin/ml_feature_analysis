@@ -25,7 +25,7 @@ from tessa.analysis.importance import FeatureImportance
 from tessa.analysis.pairwise import PairwiseSeparability
 from tessa.analysis.relations import LaggedRelations, MutualInfoNetwork
 from tessa.analysis.semi import LabelSpreadingAnalysis, PULearningAnalysis
-from tessa.analysis.separability import SeparabilityTest
+from tessa.analysis.separability import SeparabilityTest, holdout_test
 from tessa.analysis.stability import ImportanceStability
 from tessa.analysis.stratified import Stratified
 
@@ -51,6 +51,7 @@ __all__ = [
     "MutualInfoNetwork",
     "PULearningAnalysis",
     "SeparabilityTest",
+    "holdout_test",
     "FeatureImportance",
     "ClusterAnalysis",
     "ClassifierEvaluation",

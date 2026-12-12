@@ -255,8 +255,10 @@ way are optimistic. Three things push back:
 2. Cross-validation folds are **grouped by asset**, so scores describe unseen
    *assets*, not unseen events, and a feature that memorizes an asset is punished.
 3. `holdout_assets` on `create_session` hides assets from the entire exploration,
-   and `confirm_on_holdout` re-tests on them once at the end. **This is the only
-   one that actually resolves the problem**; the first two only reduce it.
+   and `confirm_on_holdout` trains on the explored assets and scores the hidden
+   ones once at the end, with the same features as the table being confirmed.
+   **This is the only one that actually resolves the problem**; the first two
+   only reduce it.
 
 ```python
 tools.create_session(data_root="data", labels_path="labels.xlsx",
@@ -265,8 +267,8 @@ tools.create_session(data_root="data", labels_path="labels.xlsx",
 tools.confirm_on_holdout(sid)   # once, at the end
 ```
 
-Note that a holdout of a single asset yields an ungrouped CV estimate, and the
-library will warn accordingly.
+The verdict is `confirmed` or `not confirmed`. A small holdout can only give a
+weak answer: the p-value counts events, so reserve enough of them in each class.
 
 ---
 

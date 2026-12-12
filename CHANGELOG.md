@@ -3,6 +3,14 @@
 ## Unreleased
 
 ### Fixed
+- **`confirm_on_holdout` now tests whether the finding carries over.** It
+  cross-validated *within* the held-out assets, refitting on them, so it could
+  pass even when the classes looked the opposite way round there. It also used
+  every registered feature instead of the chosen table's. It now trains on the
+  explored assets, rebuilds that table's exact columns for the held-out ones and
+  scores them once. The result is under `holdout` (was `separability`), with a
+  `confirmed` / `not confirmed` verdict. Also available as
+  `tessa.analysis.holdout_test`.
 - **Agent tools accept a list sent as text.** Open-weight models often send
   `'["a", "b"]'` or `'a'` where a tool takes a list. `materialize` and others
   read that one character at a time and reported unknown features such as `'['`,

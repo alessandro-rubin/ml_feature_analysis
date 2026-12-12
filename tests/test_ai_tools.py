@@ -10,6 +10,7 @@ import json
 import pytest
 
 from tessa.ai import tools
+from tessa.ai.demo_data import generate
 from tessa.ai.session import drop_session
 
 
@@ -439,7 +440,38 @@ def test_holdout_assets_are_hidden_then_usable_for_confirmation(
         out = _ok(tools.confirm_on_holdout(sid))
         assert out["holdout_assets"] == ["A3"]
         assert out["n_events"] == 8  # A3 only
-        assert "cv_balanced_accuracy" in out["separability"]
+        assert out["holdout"]["balanced_accuracy"] >= 0.75
+        assert out["holdout"]["n_training_rows"] == 16  # A1 and A2
+    finally:
+        drop_session(sid)
+
+
+def test_holdout_scores_the_chosen_table_not_everything_registered(tmp_path):
+    """The raw aggregates are blind here; a registered feature must not rescue them."""
+    # One miss among a single asset's 8 events is already p > 0.05: hold out two.
+    root, labels = generate(tmp_path / "data", assets=[f"A{i}" for i in range(1, 7)])
+    sid = _ok(
+        tools.create_session(
+            data_root=str(root),
+            labels_path=str(labels),
+            output_dir=str(tmp_path / "out"),
+            holdout_assets=["A5", "A6"],
+        )
+    )["session_id"]
+    try:
+        _ok(tools.build_events(sid))
+        jerk = dict(expression='pl.col("vibration").diff().abs()', rationale="ordering")
+        _ok(tools.create_feature(sid, "vibration__jerk", **jerk))
+        _ok(tools.materialize(sid, sources=["vibration"], table_name="blind"))
+        _ok(tools.materialize(sid, feature_names=["vibration__jerk"], table_name="sighted"))
+        _ok(tools.drop_feature(sid, "vibration__jerk"))
+
+        blind = _ok(tools.confirm_on_holdout(sid, table="blind"))["holdout"]
+        assert blind["n_features"] == 4
+        assert blind["verdict"] == "not confirmed"
+        # A table outlives the features it was built from.
+        sighted = _ok(tools.confirm_on_holdout(sid, table="sighted"))["holdout"]
+        assert sighted["verdict"] == "confirmed"
     finally:
         drop_session(sid)
 

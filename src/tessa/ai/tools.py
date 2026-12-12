@@ -39,6 +39,7 @@ from tessa.ai.expressions import compile_aggregator_expression, compile_feature_
 from tessa.ai.session import AgentSession, FeatureLedgerEntry
 from tessa.ai.session import create_session as _new_session
 from tessa.ai.session import get_session
+from tessa.analysis.separability import holdout_test
 from tessa.dataset.builder import build as build_events_dict
 from tessa.features.aggregates import AggSpec
 from tessa.features.builtins import (
@@ -343,6 +344,7 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
         ac = s.cfg.asset_col
         labels = labels.filter(~pl.col(ac).is_in(list(s.holdout_assets)))
     s.events = build_events_dict(labels, s.cfg, columns=columns)
+    s.event_columns = columns
     per_asset: dict[str, int] = {}
     for eid in s.events:
         asset = eid.split("_")[0]
@@ -788,17 +790,17 @@ def materialize(
             "InvalidArgument", f"Unknown kind {kind!r}.", "Use 'event', 'tumbling' or 'sliding'."
         )
 
-    df = materialize_frames(
-        events,
-        spec,
-        s.cfg,
+    recipe: dict[str, Any] = dict(
+        spec=spec,
         sources=sources,
         aggregators=aggs,
         feature_names=resolved_features,
-        feature_registry=s.features,
-        aggregator_registry=s.aggregators,
+        feature_registry=s.features.copy(),
+        aggregator_registry=s.aggregators.copy(),
     )
+    df = materialize_frames(events, cfg=s.cfg, **recipe)
     s.tables[table_name] = df
+    s.recipes[table_name] = recipe
     s.active_table = table_name
     s.invalidate_runs(table_name)
     for entry in s.ledger:
@@ -1171,15 +1173,16 @@ def feature_ledger(session_id: str) -> dict:
 def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
     """Re-test on the held-out assets. Use once, at the end.
 
-    Everything before this measured performance on data you selected features
-    against. This is the only check against assets the exploration never saw.
+    Trains on the explored assets with the table's exact features, then scores
+    the held-out assets once. Everything before this measured performance on data
+    you selected features against; this is the only check on unseen assets.
 
     Args:
         session_id: From create_session (which must have been given holdout_assets).
         table: Which table's feature set to re-test. Defaults to the active one.
 
     Returns:
-        Separability measured on the held-out assets alone.
+        Balanced accuracy on the held-out assets, with a p-value and a verdict.
     """
     s = _session(session_id)
     if not s.holdout_assets:
@@ -1195,34 +1198,20 @@ def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
     if held.is_empty():
         raise ToolError("NotFound", "No labelled events belong to the held-out assets.")
 
-    events = build_events_dict(held, s.cfg)
-    spec_df = s.tables[key]
-    feature_cols = [c for c in s.features.names()]
-    aggs = sorted(
-        {c.split("__")[-1] for c in spec_df.columns if "__" in c} & set(s.aggregators.names())
-    )
-    df = materialize_frames(
-        events,
-        WindowSpec.event(),
-        s.cfg,
-        aggregators=aggs or ["mean", "std", "min", "max"],
-        feature_names=feature_cols or [],
-        feature_registry=s.features,
-        aggregator_registry=s.aggregators,
-    )
-    from tessa.run import Run
-
-    holdout_run = Run(df, target_col=s.cfg.class_col, cfg=s.cfg, label_cols=events.label_cols)
+    events = build_events_dict(held, s.cfg, columns=s.event_columns)
+    df = materialize_frames(events, cfg=s.cfg, **s.recipes[key])
     try:
-        holdout_run.run("separability")
+        result = holdout_test(s.run_for(key).ctx, df)
     except Exception as exc:
         raise ToolError("AnalysisSkipped", f"Could not evaluate the holdout: {exc}")
     return {
         "session_id": session_id,
         "holdout_assets": list(s.holdout_assets),
-        "n_events": df.height,
-        "separability": _separability_summary(holdout_run),
-        "note": "Measured on assets excluded from every earlier step.",
+        "table": key,
+        "n_events": len(events),
+        "holdout": {k: render.jsonable(v) for k, v in result.items()},
+        "note": "Trained on the explored assets, scored once on assets excluded from "
+        "every earlier step. Changing features after seeing this makes it optimistic too.",
     }
 
 
