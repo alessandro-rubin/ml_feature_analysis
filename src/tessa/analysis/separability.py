@@ -176,6 +176,9 @@ class SeparabilityTest:
 
         model = RandomForestClassifier(**seeded(self.rf_params, ctx.cfg))
         observed = _cv_balanced_accuracy(model, X, y, plan)
+        # The permutations already fill the cores; a forest that asks for all of
+        # them again in each worker only slows the test down.
+        model.set_params(n_jobs=1)
         rng = np.random.RandomState(ctx.cfg.random_state)
         perm_scores = np.asarray(
             Parallel(n_jobs=-1)(

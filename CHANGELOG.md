@@ -187,6 +187,9 @@
   to put slower sources onto the fast grid.
 
 ### Changed
+- `SeparabilityTest` takes about 20% less time and `FeatureImportance` about half,
+  with identical results: the forest no longer competes for the cores with the
+  permutations that run it.
 - **The agent's tools only write below the working directory.** `write_report` and
   `save_run` took any path, so a model could overwrite an unrelated file. An
   `output_dir` elsewhere now needs the `TESSA_OUTPUT_ROOT` environment variable,

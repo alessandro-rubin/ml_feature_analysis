@@ -33,6 +33,9 @@ class FeatureImportance:
         rf.fit(X, y)
         mdi = pd.Series(rf.feature_importances_, index=prep.feature_cols, name="rf_mdi")
 
+        # One level of parallelism: the features are shuffled in parallel below.
+        forest_jobs = rf.n_jobs
+        rf.set_params(n_jobs=1)
         perm = permutation_importance(
             rf,
             X,
@@ -41,6 +44,7 @@ class FeatureImportance:
             random_state=ctx.cfg.random_state,
             n_jobs=-1,
         )
+        rf.set_params(n_jobs=forest_jobs)
         perm_mean = pd.Series(perm.importances_mean, index=prep.feature_cols, name="perm_mean")
         perm_std = pd.Series(perm.importances_std, index=prep.feature_cols, name="perm_std")
 
