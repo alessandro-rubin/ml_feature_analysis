@@ -380,6 +380,35 @@ def test_every_tool_has_a_docstring_with_args_and_returns():
             assert "Args:" in doc, fn.__name__
 
 
+# ── lists sent as text ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "sent,columns",
+    [
+        ('["vibration", "pressure"]', {"vibration__mean", "pressure__mean"}),
+        ("['vibration', 'pressure']", {"vibration__mean", "pressure__mean"}),
+        ("vibration", {"vibration__mean"}),
+        ("", {"vibration__mean", "pressure__mean", "temperature__mean"}),
+    ],
+)
+def test_a_list_sent_as_text_is_read_as_a_list(built, sent, columns):
+    out = _ok(tools.materialize(built, sources=sent, aggregators='["mean"]'))
+    assert {c for c in out["columns_sample"] if c.endswith("__mean")} == columns
+
+
+@pytest.mark.parametrize("sent", ["__all__", '["__all__"]', ["__all__"]])
+def test_all_features_can_be_requested_in_any_form(built, sent):
+    _ok(tools.seed_builtin_features(built, sources='["vibration"]', kinds="diff1"))
+    out = _ok(tools.materialize(built, feature_names=sent))
+    assert "vibration__diff1__mean" in out["columns_sample"]
+
+
+def test_an_unknown_feature_sent_as_text_is_named_whole(built):
+    err = tools.materialize(built, feature_names='["nope"]')["error"]
+    assert "['nope']" in err["message"]
+
+
 # ── holdout ──────────────────────────────────────────────────────────────────
 
 

@@ -17,8 +17,10 @@ open-weight model rather than a frontier one:
 
 from __future__ import annotations
 
+import ast
 import functools
 import inspect
+import typing
 from pathlib import Path
 from typing import Any, Callable
 
@@ -84,10 +86,33 @@ class ToolError(Exception):
         return {"error": err}
 
 
+def _takes_list(hint: Any) -> bool:
+    return typing.get_origin(hint) is list or any(map(_takes_list, typing.get_args(hint)))
+
+
+def _as_list(value: Any) -> Any:
+    """Read a list that was sent as text: ``'["a", "b"]'``, or a bare ``'a'``.
+
+    Open-weight models do this often. Left alone, the string is iterated one
+    character at a time and the error names features like ``'['``.
+    """
+    if not isinstance(value, str):
+        return value
+    if not value.strip():
+        return None
+    try:
+        parsed = ast.literal_eval(value.strip())
+    except (ValueError, SyntaxError):
+        return [value]
+    return parsed if isinstance(parsed, list) else [value]
+
+
 def tool(fn: Callable[..., dict]) -> Callable[..., dict]:
     """Wrap a tool so it always returns a payload, never an exception."""
+    list_params = {n for n, hint in typing.get_type_hints(fn).items() if _takes_list(hint)}
 
     def guarded(*args: Any, **kwargs: Any) -> dict:
+        kwargs = {k: _as_list(v) if k in list_params else v for k, v in kwargs.items()}
         try:
             return fn(*args, **kwargs)
         except ToolError as exc:

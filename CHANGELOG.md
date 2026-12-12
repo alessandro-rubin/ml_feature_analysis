@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Fixed
+- **Agent tools accept a list sent as text.** Open-weight models often send
+  `'["a", "b"]'` or `'a'` where a tool takes a list. `materialize` and others
+  read that one character at a time and reported unknown features such as `'['`,
+  costing the model several turns. Every list parameter now reads all three forms.
 - **Numeric label-sheet columns no longer leak into the features.** Label
   columns were told apart from signals by dtype, so a numeric extra column of
   the label table (a severity score, an operator confidence, an integer
