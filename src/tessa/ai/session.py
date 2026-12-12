@@ -77,9 +77,13 @@ class AgentSession:
     cfg: Config
     labels: pl.DataFrame | None = None
     events: dict[str, pl.LazyFrame] | None = None
+    event_columns: list[str] | None = None
     features: FeatureRegistry = field(default_factory=FeatureRegistry)
     aggregators: AggregatorRegistry = field(default_factory=AggregatorRegistry)
     tables: dict[str, pl.DataFrame] = field(default_factory=dict)
+    # The materialize arguments behind each table, so confirm_on_holdout can
+    # rebuild the same columns. Registries are copies: a feature may be dropped later.
+    recipes: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_table: str | None = None
     runs: dict[str, Run] = field(default_factory=dict)
     ledger: list[FeatureLedgerEntry] = field(default_factory=list)

@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import polars as pl
 from joblib import Parallel, delayed
 from sklearn.base import clone
 from sklearn.ensemble import RandomForestClassifier
@@ -62,6 +63,75 @@ def _shuffle(y: np.ndarray, groups: np.ndarray | None, rng) -> np.ndarray:
         m = groups == g
         idx[m] = rng.permutation(idx[m])
     return y[idx]
+
+
+def holdout_test(
+    ctx: AnalysisContext,
+    holdout: pl.DataFrame,
+    n_permutations: int = 1000,
+    rf_params: dict | None = None,
+) -> dict[str, Any]:
+    """Fit on every row of ``ctx``, then score once on ``holdout``.
+
+    This asks whether what was learned carries over to rows that were never
+    explored. Cross-validating *within* the held-out rows does not: it refits on
+    them, so it can pass even when the classes look the opposite way round there.
+
+    The p-value shuffles the held-out labels against the fixed predictions, one
+    label per event, so several windows of one event count as one observation.
+
+    Raises
+    ------
+    ValueError
+        If ``holdout`` lacks a feature the model was fitted on, or has fewer than
+        two classes among the rows that can be scored.
+    """
+    prep = prepare_xy(ctx)
+    missing = [c for c in prep.feature_cols if c not in holdout.columns]
+    if missing:
+        raise ValueError(f"The holdout table lacks feature column(s) {missing}.")
+
+    df = holdout.to_pandas()
+    known = df[ctx.target_col].isin(prep.encoder.classes_)
+    df = df[known & df[prep.feature_cols].notna().all(axis=1)]
+    y = prep.encoder.transform(df[ctx.target_col])
+    n_classes = len(np.unique(y))
+    if n_classes < 2:
+        raise ValueError(
+            f"Only {len(df)} of {holdout.height} holdout rows can be scored, covering "
+            f"{n_classes} class(es); at least 2 classes are needed."
+        )
+
+    params = rf_params or SeparabilityTest().rf_params
+    model = RandomForestClassifier(**seeded(params, ctx.cfg))
+    model.fit(prep.X.to_numpy(dtype=float), prep.y)
+    predicted = model.predict(df[prep.feature_cols].to_numpy(dtype=float))
+    observed = balanced_accuracy_score(y, predicted)
+
+    events = df["event_id"].to_numpy() if "event_id" in df.columns else np.arange(len(df))
+    _, first, event_of_row = np.unique(events, return_index=True, return_inverse=True)
+    event_labels = y[first]
+    rng = np.random.RandomState(ctx.cfg.random_state)
+    null = np.array(
+        [
+            balanced_accuracy_score(y_null, predicted)
+            for y_null in (
+                rng.permutation(event_labels)[event_of_row] for _ in range(n_permutations)
+            )
+        ]
+    )
+    p_value = float((np.sum(null >= observed) + 1.0) / (n_permutations + 1))
+    chance = 1.0 / n_classes
+    return {
+        "balanced_accuracy": float(observed),
+        "chance_level": chance,
+        "perm_p_value": p_value,
+        "verdict": "confirmed" if p_value <= 0.05 and observed > chance else "not confirmed",
+        "n_training_rows": len(prep.X),
+        "n_events_scored": len(first),
+        "n_rows_skipped": holdout.height - len(df),
+        "n_features": len(prep.feature_cols),
+    }
 
 
 @dataclass
@@ -106,6 +176,9 @@ class SeparabilityTest:
 
         model = RandomForestClassifier(**seeded(self.rf_params, ctx.cfg))
         observed = _cv_balanced_accuracy(model, X, y, plan)
+        # The permutations already fill the cores; a forest that asks for all of
+        # them again in each worker only slows the test down.
+        model.set_params(n_jobs=1)
         rng = np.random.RandomState(ctx.cfg.random_state)
         perm_scores = np.asarray(
             Parallel(n_jobs=-1)(

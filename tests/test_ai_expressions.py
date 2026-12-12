@@ -31,6 +31,8 @@ ACCEPTED = [
     'pl.col("a").rolling_quantile(0.9, window_size=20)',
     'pl.max_horizontal(pl.col("a"), pl.col("b"))',
     'pl.col("a").is_between(0, 1)',
+    'pl.col("a") * 10**-3 + 2**0.5 - 60 * 24',
+    'pl.col("a") ** 2 ** 3',
 ]
 
 REJECTED = [
@@ -79,6 +81,17 @@ def test_accepts_legitimate_expressions(src):
 def test_rejects(src, label):
     with pytest.raises(ExpressionError):
         compile_feature_expression(src)
+
+
+@pytest.mark.parametrize(
+    "constant",
+    ["9**9**9", "(9**9)**9", "2**-9999999999", "(9 if 1 else 9)**9", '"a" * 10**10', "[1] * 10**10"]
+    + ["(1, 2) * 10**10", "...**2"],
+)
+def test_constants_that_would_hang_the_process_are_rejected(constant):
+    """Python computes these while building the expression, before any preview or budget."""
+    with pytest.raises(ExpressionError):
+        compile_feature_expression(f'pl.col("a") * ({constant})')
 
 
 def test_rejection_happens_before_execution(tmp_path):

@@ -94,7 +94,14 @@ Refer to the column as `c`:
 _OPERATING = """\
 # Operating rules
 
-- Call tools one step at a time and read each result before deciding the next.
+- Turns are limited; tool calls within a turn are not. Send several calls in one
+  turn whenever their arguments do not depend on a result you have yet to see.
+- Calls in one turn run in the order you give them, so a turn can hold a chain:
+  build_events, seed_builtin_features, materialize, characterize_classes. Preview
+  all your candidate features in one turn, and create, materialize and score the
+  survivors in the next. Only create_session has to go alone, for its session_id.
+- If a call in a chain fails, the later ones still run. Resend what failed and
+  whatever relied on it.
 - Every tool returns either a result or {"error": {...}} with a hint. Read the
   hint and correct yourself; do not repeat a failing call unchanged.
 - Pass the session_id returned by create_session to every other tool.
@@ -128,13 +135,26 @@ def system_prompt() -> str:
     )
 
 
-def opening_message(goal: str, data_root: str, labels_path: str | None) -> str:
-    """The first user turn. Everything volatile lives here, after the cache breakpoint."""
+def opening_message(
+    goal: str,
+    data_root: str,
+    labels_path: str | None,
+    prepared: str | None = None,
+    max_turns: int | None = None,
+) -> str:
+    """The first user turn. Everything volatile lives here, after the cache breakpoint.
+
+    ``prepared`` is the text from :func:`tessa.ai.prepare.prepare`, when the setup was
+    run beforehand; ``max_turns`` tells the model how far it can plan.
+    """
     lines = [f"Data root: {data_root}"]
     if labels_path:
         lines.append(f"Labels file: {labels_path}")
     lines.append("")
     lines.append(f"Goal: {goal}")
     lines.append("")
-    lines.append("Start by creating a session and describing the data.")
+    if max_turns is not None:
+        lines.append(f"You have {max_turns} turns, so leave enough to test what you invent.")
+        lines.append("")
+    lines.append(prepared or "Start by creating a session and describing the data.")
     return "\n".join(lines)

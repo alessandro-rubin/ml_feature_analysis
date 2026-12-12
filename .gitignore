@@ -41,3 +41,7 @@ demo_data/
 demo_outputs/
 
 test_notebook.ipynb
+
+# ai
+.agents/
+skills-lock.json

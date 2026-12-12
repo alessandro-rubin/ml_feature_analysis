@@ -1,0 +1,352 @@
+"""``tessa-eval``: run contenders on the eval tasks, score them, report.
+
+Results are appended to a JSONL file, one line per run, and a run already in it is
+skipped. A free model's daily quota therefore only means running the same command
+again tomorrow. Model runs made with another prompt or other tool descriptions are
+kept in the file but neither reported nor counted as done.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import tempfile
+import time
+from functools import partial
+from pathlib import Path
+from statistics import mean
+from typing import Any, Callable
+
+from tessa.ai import tracing
+from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
+from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
+from tessa.ai.prompts import system_prompt
+from tessa.ai.schemas import tool_schemas
+from tessa.analysis import holdout_test
+
+__all__ = ["main", "report", "run", "score"]
+
+DEFAULT_OUT = Path("outputs/evals/results.jsonl")
+# The setup takes a model about 6 turns, so both leave the same room for the rest.
+TURNS_PREPARED, TURNS_FROM_SCRATCH = 9, 15
+CHANCE = 0.5
+
+
+# ── scoring ──────────────────────────────────────────────────────────────────
+
+
+def _channels_read(recipe: dict[str, Any], columns: list[str]) -> set[str]:
+    """The raw channels behind the feature columns of a table."""
+    registry = recipe["feature_registry"]
+    channels: set[str] = set()
+    for column in columns:
+        for aggregator in recipe["aggregators"]:
+            name = column.removesuffix(f"__{aggregator}")
+            if name != column:
+                channels |= set(registry.get(name).deps) if name in registry else {name}
+    return channels
+
+
+def score(data: Dataset, submission: Submission) -> dict[str, Any]:
+    """Train on the visible data and score the hidden data, with the submitted table.
+
+    Delivering nothing usable scores as guessing, so that a contender gains nothing
+    by failing. An API failure is nobody's answer and gets no score.
+    """
+    if submission.status == "api_error":
+        return {}
+    right = VERDICT[data.task.separable]
+    scores: dict[str, Any] = {
+        "hidden_balanced_accuracy": CHANCE,
+        "verdict_correct": submission.verdict == right,
+        "used_trap": False,
+    }
+    if submission.recipe is None:
+        return scores
+    try:
+        visible, hidden = (
+            context(root, labels, submission.recipe, submission.columns)
+            for root, labels in (
+                (data.visible_root, data.visible_labels),
+                (data.hidden_root, data.hidden_labels),
+            )
+        )
+        scores["used_trap"] = bool(
+            _channels_read(submission.recipe, visible.df.columns) & set(data.task.traps)
+        )
+        result = holdout_test(visible, hidden.df)
+        scores["hidden_balanced_accuracy"] = result["balanced_accuracy"]
+    except Exception as exc:  # e.g. a feature that is infinite on the hidden data
+        scores["unusable_table"] = f"{type(exc).__name__}: {exc}"[:300]
+    return scores
+
+
+VERDICT = {True: "separable", False: "not separable"}
+
+
+# ── running ──────────────────────────────────────────────────────────────────
+
+
+def prompt_version() -> str:
+    """Identifies what the model is told: the system prompt and the tool descriptions."""
+    told = system_prompt() + json.dumps(tool_schemas(), sort_keys=True)
+    return hashlib.sha256(told.encode()).hexdigest()[:8]
+
+
+def _load(path: Path) -> list[dict[str, Any]]:
+    """The rows that can be compared with a run made now."""
+    if not path.exists():
+        return []
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+    current = prompt_version()
+    return [r for r in rows if r["suite"] == SUITE and r.get("prompt", current) == current]
+
+
+def _backend(spec: str) -> tuple[Any, int | None]:
+    """The backend for ``provider`` or ``provider:model``, and the window to stay inside.
+
+    ``openrouter:qwen/qwen3.8-27b``, for example, or ``ollama:qwen3:8b``. A local
+    server is checked first, as ``tessa-agent`` does.
+    """
+    provider, _, model = spec.partition(":")
+    if provider == "anthropic":
+        from tessa.ai.backend_anthropic import DEFAULT_MODEL, build_backend
+
+        return build_backend(model=model or DEFAULT_MODEL), None
+    from tessa.ai.backend_openai import DEFAULT_MAX_TOKENS, PROVIDERS, build_backend
+
+    if provider in PROVIDERS and PROVIDERS[provider].local:
+        from tessa.ai.local import probe
+
+        found = probe(provider, model=model or None)
+        for warning in found.warnings:
+            print(f"  warning: {warning}")
+        window = found.context_length
+        reply = min(DEFAULT_MAX_TOKENS, window // 4) if window else None
+        return build_backend(provider=provider, model=found.model, max_tokens=reply), window
+    return build_backend(provider=provider, model=model or None), None
+
+
+def run(
+    contenders: list[str],
+    tasks: list[str],
+    seeds: int,
+    out: Path = DEFAULT_OUT,
+    max_turns: int | None = None,
+    max_requests: int | None = None,
+    prepared: bool = True,
+    backend_for: Callable[[str], tuple[Any, int | None]] = _backend,
+) -> list[dict[str, Any]]:
+    """Run what is missing from ``out`` and append it. Returns the new rows."""
+    max_turns = max_turns or (TURNS_PREPARED if prepared else TURNS_FROM_SCRATCH)
+    done = {
+        (r["contender"], r["task"], r["seed"]) for r in _load(out) if r["status"] != "api_error"
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rows: list[dict[str, Any]] = []
+    spent = 0
+    for spec in contenders:
+        backend, window = (None, None) if spec in BASELINES else backend_for(spec)
+        if backend is None:
+            name, model, solve, settings = spec, "none", BASELINES[spec], {}
+        else:
+            # Its own setup is a different question, so never mixed with the rest.
+            name = f"{backend.name}:{backend.model}" + ("" if prepared else " (own setup)")
+            model = backend.model
+            solve = partial(
+                agent,
+                backend=backend,
+                max_turns=max_turns,
+                prepared=prepared,
+                context_tokens=window,
+            )
+            settings = {"max_turns": max_turns, "prompt": prompt_version()}
+        failures = 0
+        # Seeds outside: a quota that runs out still leaves every task tried once.
+        for seed in range(seeds):
+            for task in tasks:
+                if (name, task, seed) in done:
+                    continue
+                if backend is not None and failures == 2:
+                    continue  # the provider is down or the quota is used up
+                # A capped run makes one more request, for its closing report.
+                if backend is not None and max_requests is not None:
+                    if spent + max_turns + 1 > max_requests:
+                        print(f"  {name} {task} #{seed}: left for later, request budget reached")
+                        continue
+                row = _run_one(name, model, task, seed, solve, settings)
+                spent += row.get("requests", 0)
+                failures = failures + 1 if row["status"] == "api_error" else 0
+                with out.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(row, default=str) + "\n")
+                rows.append(row)
+                print("  " + _line(row), flush=True)
+    return rows
+
+
+def _run_one(
+    name: str,
+    model: str,
+    task: str,
+    seed: int,
+    solve: Callable[[Dataset], Submission],
+    settings: dict[str, Any],
+) -> dict[str, Any]:
+    row: dict[str, Any] = {"suite": SUITE, "contender": name, "task": task, "seed": seed}
+    row |= settings
+    # Windows keeps memory-mapped parquet files open a little longer than we do.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        data = generate(TASKS[task], seed, Path(tmp))
+        with tracing.run_trace(
+            name.partition(":")[0],
+            model,
+            data.task.goal,
+            name="solve-eval-task",
+            tags=["eval"],
+            metadata={"contender": name, "task": task, "seed": str(seed), "suite": str(SUITE)}
+            | ({"prompt": row["prompt"]} if "prompt" in row else {}),
+        ) as root:
+            started = time.perf_counter()
+            submission = solve(data)
+            row["seconds"] = round(time.perf_counter() - started, 1)
+            row |= {"status": submission.status, "verdict": submission.verdict, **submission.stats}
+            scores = score(data, submission)
+            row |= scores
+            root.update(output=submission.stats.get("report") or submission.verdict)
+            for key in ("hidden_balanced_accuracy", "verdict_correct", "used_trap"):
+                if key in scores:
+                    root.score_trace(name=key, value=float(scores[key]))
+    return row
+
+
+def _line(row: dict[str, Any]) -> str:
+    head = f"{row['contender']} {row['task']} #{row['seed']}: "
+    if row["status"] == "api_error":
+        return head + f"API error, not scored ({row['error'][:120]})"
+    mark = "right" if row["verdict_correct"] else "wrong"
+    return head + (
+        f"hidden accuracy {row['hidden_balanced_accuracy']:.2f}, "
+        f"{mark} verdict ({row['verdict']}), {row['seconds']:.0f}s"
+    )
+
+
+# ── reporting ────────────────────────────────────────────────────────────────
+
+
+def _table(header: list[str], rows: list[list[str]]) -> str:
+    lines = [header, ["---"] * len(header), *rows]
+    return "\n".join("| " + " | ".join(line) + " |" for line in lines)
+
+
+def report(rows: list[dict[str, Any]]) -> str:
+    """The results as markdown: accuracy and verdicts by task, then effort."""
+    contenders = list(dict.fromkeys(r["contender"] for r in rows))
+    tasks = [t for t in TASKS if any(r["task"] == t for r in rows)]
+    scored = [r for r in rows if r["status"] != "api_error"]
+
+    def cell(contender: str, task: str) -> str:
+        runs = [r for r in scored if r["contender"] == contender and r["task"] == task]
+        if not runs:
+            return "–"
+        right = f"{sum(r['verdict_correct'] for r in runs)}/{len(runs)}"
+        if not TASKS[task].separable:
+            return right  # accuracy on random labels means nothing
+        values = [r["hidden_balanced_accuracy"] for r in runs]
+        spread = f" [{min(values):.2f}–{max(values):.2f}]" if len(runs) > 1 else ""
+        return f"{mean(values):.2f}{spread} · {right}"
+
+    def average(runs: list[dict[str, Any]], key: str, fmt: str) -> str:
+        values = [r[key] for r in runs if r.get(key) is not None]
+        return fmt.format(mean(values)) if values else "–"
+
+    effort = []
+    for contender in contenders:
+        runs = [r for r in scored if r["contender"] == contender]
+        calls = sum(r.get("tool_calls", 0) for r in runs)
+        effort.append(
+            [
+                contender,
+                str(len(runs)),
+                str(sum(r["contender"] == contender for r in rows) - len(runs)),
+                str(sum(r["status"] == "no_answer" for r in runs)),
+                str(sum(r["used_trap"] for r in runs)),
+                f"{sum(r['tool_errors'] for r in runs if 'tool_errors' in r)}/{calls}"
+                if calls
+                else "–",
+                average(runs, "requests", "{:.0f}"),
+                average(runs, "input_tokens", "{:,.0f}"),
+                average(runs, "cost", "${:.3f}"),
+                average(runs, "seconds", "{:.0f}"),
+            ]
+        )
+    return "\n\n".join(
+        [
+            "Balanced accuracy on hidden assets (0.5 is guessing) [lowest–highest] · right verdicts",
+            _table(["contender", *tasks], [[c, *(cell(c, t) for t in tasks)] for c in contenders]),
+            "Effort, averaged over scored runs",
+            _table(
+                ["contender", "runs", "API failures", "no answer", "used a leak"]
+                + ["tool errors", "requests", "input tokens", "cost", "seconds"],
+                effort,
+            ),
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="tessa-eval", description=__doc__.split("\n\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    running = commands.add_parser("run", help="Run contenders, skipping what is already done")
+    running.add_argument(
+        "contenders",
+        nargs="+",
+        help=f"Any of {', '.join(BASELINES)}, or a model as provider[:model], e.g. openrouter",
+    )
+    running.add_argument("--tasks", nargs="+", choices=list(TASKS), default=list(TASKS))
+    running.add_argument("--seeds", type=int, default=3, help="Fresh datasets per task")
+    running.add_argument(
+        "--max-turns",
+        type=int,
+        help=f"Default {TURNS_PREPARED}, or {TURNS_FROM_SCRATCH} with --own-setup",
+    )
+    running.add_argument(
+        "--own-setup",
+        action="store_true",
+        help="Let the model do the setup itself instead of starting from a first analysis",
+    )
+    running.add_argument(
+        "--max-requests",
+        type=int,
+        help="Start no model run that could exceed this many requests in total",
+    )
+    running.add_argument("--trace", action="store_true", help="Send runs and scores to Langfuse")
+    reporting = commands.add_parser("report", help="Print the results so far as markdown")
+    for command in (running, reporting):
+        command.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    args = parser.parse_args(argv)
+
+    if args.command == "run":
+        try:
+            if args.trace:
+                tracing.enable()
+            run(
+                args.contenders,
+                args.tasks,
+                args.seeds,
+                args.out,
+                args.max_turns,
+                args.max_requests,
+                prepared=not args.own_setup,
+            )
+        except RuntimeError as exc:  # a missing key or package, with its remedy
+            print(f"\n{exc}\n", file=sys.stderr)
+            return 2
+    rows = _load(args.out)
+    print("\n" + report(rows) if rows else f"No results in {args.out} yet.")
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

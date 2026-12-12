@@ -3,6 +3,36 @@
 ## Unreleased
 
 ### Fixed
+- **Results are reproducible again when a table has derived features.** Features
+  were materialized in the order of a Python set, which changes from one process to
+  the next. The table's column order changed with it, and so did every random
+  forest despite a fixed `random_state`: the same analysis gave a cross-validated
+  accuracy of 0.5625 in one run and 0.575 in the next. Features now keep the order
+  in which they were registered or requested.
+- **`characterize_classes` no longer misreads its own evidence.** It told the agent
+  that no single feature separates the weakest pair, and to invent more, even when
+  one separated it perfectly.
+- `score_features` reports an analysis that failed under `skipped`, like
+  `characterize_classes`, instead of returning an empty result without a reason.
+- **A feature expression can no longer hang the process with constants.** Python
+  computed `9**9**9` or `"a" * 10**10` while building the expression, before the
+  preview or any budget applied. Such constants are now rejected.
+- **The `materialize` tool keeps requested features when `sources` is given.**
+  With both `sources` and `feature_names`, the features were left out of the
+  table without a warning while the ledger listed them as included, so an agent
+  could conclude that its feature did not help.
+- **`confirm_on_holdout` now tests whether the finding carries over.** It
+  cross-validated *within* the held-out assets, refitting on them, so it could
+  pass even when the classes looked the opposite way round there. It also used
+  every registered feature instead of the chosen table's. It now trains on the
+  explored assets, rebuilds that table's exact columns for the held-out ones and
+  scores them once. The result is under `holdout` (was `separability`), with a
+  `confirmed` / `not confirmed` verdict. Also available as
+  `tessa.analysis.holdout_test`.
+- **Agent tools accept a list sent as text.** Open-weight models often send
+  `'["a", "b"]'` or `'a'` where a tool takes a list. `materialize` and others
+  read that one character at a time and reported unknown features such as `'['`,
+  costing the model several turns. Every list parameter now reads all three forms.
 - **Numeric label-sheet columns no longer leak into the features.** Label
   columns were told apart from signals by dtype, so a numeric extra column of
   the label table (a severity score, an operator confidence, an integer
@@ -50,8 +80,62 @@
   first, with a `UserWarning` naming them, and listed in
   `PreparationReport.dropped_features`. Before, a single all-null column made the
   default `drop_rows` policy discard every event.
+- **Memory no longer grows with the number of events.** `to_period`, windowed
+  `materialize` and the `check="rows"` availability scan handed every event's
+  query to one `pl.collect_all`, which let polars hold many events' per-sample
+  frames at once: on a benchmark of 600 events (12 h at 1 Hz, 16 signals, 48
+  derived features) peak memory reached 3.6 GB and kept rising with each event
+  added. Events are now collected in batches (`tessa.features.batching`), with
+  identical results: the same benchmark peaks at 1.1 GB with 150 events and
+  1.2 GB with 600, in about the same time.
+- `FeatureImportance`: a constant feature got an infinite Kruskal-Wallis
+  statistic (scipy divides by a zero tie correction), ranking it first on that
+  test and lifting its composite score. Constant features now get NaN, like the
+  ANOVA, and rank last; the warnings sklearn and scipy raise for them are
+  silenced.
+- The importance figure's signal legend sits outside the axes, so it no longer
+  covers bars when every composite score is high.
 
 ### Added
+- **`tessa-agent --prepare`** runs the setup and a first analysis before the model
+  starts and tells it the turn limit, which saves about 6 turns. `tessa-eval` does
+  this by default (`--own-setup` turns it off), so a run takes 9 turns, not 15.
+- **`tessa-eval`: does the agent beat pipelines without AI?** Six synthetic tasks
+  with known answers, scored in code on hidden assets; four contenders that need no
+  model (raw aggregates, stock features, a brute-force feature search, the known
+  answer) and any model the agent can run on. Runs resume, so a free daily quota
+  is enough. See "Evals" in `AI_INTEGRATION.md`.
+- **Langfuse tracing of agent runs: `tessa-agent --trace`** (new `observability`
+  extra). Records each model call with its prompt, reasoning, tokens and cost, and
+  each tool call with its arguments, result and errors. Off by default, even with
+  credentials set; `TESSA_TRACE=1` turns it on for the MCP server and notebooks.
+- **Real example data: `tessa.examples.fetch_wind_farm_a`.** Downloads Wind
+  Farm A of the CARE to Compare wind-turbine benchmark (5 turbines, 10-minute
+  SCADA data, 22 labelled fault run-ups and normal periods; CC BY-SA 4.0) from
+  Zenodo, about 160 MB read out of the 5.5 GB archive with HTTP range requests,
+  and writes it as a tessa store: monthly parquet files per turbine, an Excel
+  label sheet, and `signals.csv` describing every column. The per-event CSVs of
+  a turbine are merged into one timeline (refused if their overlaps disagree),
+  two datasets stamped one day late are realigned, and sensor columns get
+  readable names. `archive=` reads a local copy of the zip instead. The
+  synthetic generator moved to `tessa.examples.synthetic`;
+  `from tessa.examples import make_example_dataset` still works.
+- **Memory controls.** `Config.events_per_batch` (default: the polars thread
+  pool size) caps how many events are read and reduced at once, and
+  `Config.memory_budget` (default `"auto"`, half the physical memory; bytes or
+  `"8GB"`; `None` for no cap) caps a batch's estimated working set. Events are
+  sized from file names and parquet footers before anything is read (rows in
+  the window x columns reduced x 32 bytes); an event above the budget on its own
+  runs alone, with a warning. `tessa.features.batching` exposes the sizing
+  (`estimate_event_rows`, `estimate_event_bytes`) and planning
+  (`plan_batches`, `collect_batched`) helpers.
+- `EventFrames.windows`: each event's `(asset_id, start, end)`, recorded by
+  `build()` / `Dataset.events()` and kept by `subset()`.
+- `asset_loader` (`merge="asof"`): the joined sources are pre-filtered to the
+  rows an anchor timestamp in the window can match (window widened by
+  `asof_tolerance` on the matching side), so they are no longer read and sorted
+  whole for every event. Results are unchanged; the step is logged as
+  `prefilter` in the provenance.
 - **Local models for the agent loop.** `tessa-agent --provider ollama`,
   `lmstudio`, `llamacpp` or `vllm` drives the tools with a model on your own
   machine: no API key, and no data leaves it. Setup instructions for each server
@@ -103,6 +187,20 @@
   to put slower sources onto the fast grid.
 
 ### Changed
+- `SeparabilityTest` takes about 20% less time and `FeatureImportance` about half,
+  with identical results: the forest no longer competes for the cores with the
+  permutations that run it.
+- **The agent's tools only write below the working directory.** `write_report` and
+  `save_run` took any path, so a model could overwrite an unrelated file. An
+  `output_dir` elsewhere now needs the `TESSA_OUTPUT_ROOT` environment variable,
+  and a report's name must end in `.html`.
+- The agent's prompt asks for several tool calls per turn, and says that they run
+  in order. It used to ask for one at a time, against what the loop is built for.
+  How far a model follows this varies: `gpt-oss-120b` still sends one.
+- **New default agent models.** Groq no longer serves `llama-3.3-70b-versatile`,
+  so `--provider groq` failed; it now uses `openai/gpt-oss-120b`. OpenRouter's
+  default is the free `nvidia/nemotron-3-ultra-550b-a55b:free` instead of a paid
+  model. NVIDIA logs what that model is sent: pass `--model` for private data.
 - `--provider local` is now an alias of `ollama`: its default model is
   `qwen3:14b` (was `qwen2.5:14b`), and like every local preset it samples at
   temperature 0.6 (was 0), allows 30 minutes per model call and does not retry.
@@ -111,6 +209,15 @@
 - The template notebook no longer drops all-null feature columns by hand nor
   switches to `NullPolicy("drop_features")`; with the fixes above the defaults
   keep every event of the example data.
+- **The analysis template runs on real data.** `notebooks/01_tp_vs_fp.ipynb` is
+  now `notebooks/01_anomaly_vs_normal.ipynb`: fault run-ups vs normal operation
+  on CARE to Compare Wind Farm A. Beyond the first verdict it shows the checks
+  that keep one honest: a column that leaks the label (`status_type_id`, derived
+  from the fault logbook), a seasonal confounder (ambient temperature alone
+  separates the classes almost as well as every signal), and a corrected
+  representation (component temperatures relative to ambient, via `@feature`),
+  after which the classes are no longer separable. Its settings cell gains
+  `NOT_SIGNALS`, `EVENTS_PER_BATCH` and `MEMORY_BUDGET`.
 
 ## 0.3.0 — 2026-09-29
 

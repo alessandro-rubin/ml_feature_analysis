@@ -21,7 +21,8 @@ reopens the classic escapes.
 What this does *not* defend against: expressions that are merely ruinous rather
 than malicious. ``pl.col("x").rolling_quantile(0.5, window_size=10_000_000)``
 is perfectly legal here. Cost is bounded by previewing on a single event and by
-the column budget in :mod:`tessa.ai.tools`, not by this compiler.
+the column budget in :mod:`tessa.ai.tools`, not by this compiler. The exception is
+arithmetic on constants, which Python evaluates before either of those applies.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ __all__ = [
 MAX_SOURCE_CHARS = 2000
 MAX_AST_NODES = 400
 MAX_CALL_ARGS = 8
+MAX_CONSTANT_BASE = 1_000_000
+MAX_CONSTANT_EXPONENT = 64
 
 # Entry points reachable as ``pl.<name>``.
 _PL_TOP = frozenset(
@@ -149,6 +152,36 @@ def _fail(msg: str, hint: str = "") -> ExpressionError:
     return ExpressionError(f"{msg}{(' ' + hint) if hint else ''}")
 
 
+def _is_constant(node: ast.AST) -> bool:
+    """No column or function in it, so Python works it out itself, all at once."""
+    return not any(isinstance(n, ast.Name) for n in ast.walk(node))
+
+
+def _reject_costly_constants(node: ast.BinOp) -> None:
+    """Refuse constants that blow up: ``9**9**9``, ``"a" * 10**10``, ``[1] * 10**10``.
+
+    Python evaluates these while the expression is being built, before the preview
+    or any budget can stop it, and cannot be interrupted.
+    """
+    if not (_is_constant(node.left) and _is_constant(node.right)):
+        return
+    for part in ast.walk(node):
+        text = isinstance(part, ast.Constant) and isinstance(part.value, str)
+        if text or isinstance(part, (ast.List, ast.Tuple)):
+            raise _fail("Arithmetic on text or lists is not allowed.")
+    if not isinstance(node.op, ast.Pow):
+        return
+    for side, limit in ((node.left, MAX_CONSTANT_BASE), (node.right, MAX_CONSTANT_EXPONENT)):
+        value = side.operand if isinstance(side, ast.UnaryOp) else side
+        number = isinstance(value, ast.Constant) and isinstance(value.value, (int, float))
+        if not number or abs(value.value) > limit:
+            raise _fail(
+                "A power of constants must be small and not nested.",
+                f"Use plain numbers up to {MAX_CONSTANT_BASE:,} ** {MAX_CONSTANT_EXPONENT}, "
+                "or write the result.",
+            )
+
+
 def _validate(tree: ast.Expression, allowed_names: frozenset[str]) -> None:
     """Walk the tree, rejecting anything outside the allowlist."""
     n_nodes = 0
@@ -191,6 +224,9 @@ def _validate(tree: ast.Expression, allowed_names: frozenset[str]) -> None:
                     f"{attr!r} is not an allowed attribute on {where}.",
                     "Call list_capabilities() to see the permitted names.",
                 )
+
+        elif isinstance(node, ast.BinOp):
+            _reject_costly_constants(node)
 
         elif isinstance(node, ast.Call):
             if not isinstance(node.func, ast.Attribute):

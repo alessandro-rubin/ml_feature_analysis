@@ -17,14 +17,17 @@ open-weight model rather than a frontier one:
 
 from __future__ import annotations
 
+import ast
 import functools
 import inspect
+import os
+import typing
 from pathlib import Path
 from typing import Any, Callable
 
 import polars as pl
 
-from tessa.ai import render
+from tessa.ai import render, tracing
 from tessa.ai.catalog import (
     UnknownAnalysis,
     analysis_entry,
@@ -37,6 +40,7 @@ from tessa.ai.expressions import compile_aggregator_expression, compile_feature_
 from tessa.ai.session import AgentSession, FeatureLedgerEntry
 from tessa.ai.session import create_session as _new_session
 from tessa.ai.session import get_session
+from tessa.analysis.separability import holdout_test
 from tessa.dataset.builder import build as build_events_dict
 from tessa.features.aggregates import AggSpec
 from tessa.features.builtins import (
@@ -51,6 +55,10 @@ from tessa.features.windows import WindowSpec, materialize as materialize_frames
 from tessa.results.store import ResultStore
 
 MAX_COLUMNS = 400
+
+# Best single-feature AUC of a class pair: from here on it separates the pair, or
+# at least helps. Below, the pair looks alike under the current features.
+SEPARATES, HELPS = 0.95, 0.75
 MAX_PREVIEW_ROWS = 5000
 
 _BUILTIN_KINDS = {
@@ -84,11 +92,33 @@ class ToolError(Exception):
         return {"error": err}
 
 
+def _takes_list(hint: Any) -> bool:
+    return typing.get_origin(hint) is list or any(map(_takes_list, typing.get_args(hint)))
+
+
+def _as_list(value: Any) -> Any:
+    """Read a list that was sent as text: ``'["a", "b"]'``, or a bare ``'a'``.
+
+    Open-weight models do this often. Left alone, the string is iterated one
+    character at a time and the error names features like ``'['``.
+    """
+    if not isinstance(value, str):
+        return value
+    if not value.strip():
+        return None
+    try:
+        parsed = ast.literal_eval(value.strip())
+    except (ValueError, SyntaxError):
+        return [value]
+    return parsed if isinstance(parsed, list) else [value]
+
+
 def tool(fn: Callable[..., dict]) -> Callable[..., dict]:
     """Wrap a tool so it always returns a payload, never an exception."""
+    list_params = {n for n, hint in typing.get_type_hints(fn).items() if _takes_list(hint)}
 
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> dict:
+    def guarded(*args: Any, **kwargs: Any) -> dict:
+        kwargs = {k: _as_list(v) if k in list_params else v for k, v in kwargs.items()}
         try:
             return fn(*args, **kwargs)
         except ToolError as exc:
@@ -110,11 +140,52 @@ def tool(fn: Callable[..., dict]) -> Callable[..., dict]:
         except Exception as exc:  # last resort — never leak a traceback
             return ToolError(type(exc).__name__, str(exc)).payload()
 
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict:
+        # Traced here rather than in call_tool, so MCP clients and notebooks,
+        # which call the functions directly, are covered too.
+        arguments = {"args": args, **kwargs} if args else kwargs
+        with tracing.observe(fn.__name__, as_type="tool", input=arguments) as obs:
+            payload = guarded(*args, **kwargs)
+            obs.update(output=payload, **tracing.failure_fields(payload))
+        return payload
+
     return wrapper
 
 
 def _session(session_id: str) -> AgentSession:
     return get_session(session_id)
+
+
+def _inside(root: str | Path, target: str | Path, what: str) -> Path:
+    """``target`` below ``root``, refusing anything that leads out of it.
+
+    The arguments come from a model, which may be confused or steered by text it read
+    in the data, so it must not reach the user's other files.
+    """
+    base = Path(root).resolve()
+    resolved = (base / target).resolve()
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ToolError(
+            "InvalidArgument",
+            f"{what} {str(target)!r} is outside {str(base)!r}.",
+            "Use a relative name without '..'.",
+        )
+    return Path(root) / target  # not resolved: payloads and traces stay free of home paths
+
+
+def _output_dir(output_dir: str) -> Path:
+    """Where a session may write: under the working directory, or TESSA_OUTPUT_ROOT."""
+    root = os.environ.get("TESSA_OUTPUT_ROOT") or "."
+    try:
+        return _inside(root, output_dir, "output_dir")
+    except ToolError as exc:
+        raise ToolError(
+            exc.kind,
+            exc.message,
+            "Leave output_dir out, or name a folder below that one. Only the user can "
+            "allow another place, with the TESSA_OUTPUT_ROOT environment variable.",
+        )
 
 
 def _need_labels(s: AgentSession) -> pl.DataFrame:
@@ -192,7 +263,7 @@ def create_session(
         class_col: Column holding the class label.
         asset_col: Column holding the asset id.
         timestamp_col: Timestamp column in the raw parquet files.
-        output_dir: Directory for saved runs, reports and figures.
+        output_dir: Folder for saved runs and reports, below the working directory.
         filename_pattern: Override the raw-file naming regex if it is non-standard.
         random_state: Seed threaded through every estimator.
         holdout_assets: Assets hidden from the whole exploration, so
@@ -206,7 +277,7 @@ def create_session(
         raise ToolError("NotFound", f"data_root {str(root)!r} does not exist.")
     s = _new_session(
         root,
-        output_dir=output_dir,
+        output_dir=_output_dir(output_dir),
         class_col=class_col,
         asset_col=asset_col,
         timestamp_col=timestamp_col,
@@ -309,6 +380,7 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
         ac = s.cfg.asset_col
         labels = labels.filter(~pl.col(ac).is_in(list(s.holdout_assets)))
     s.events = build_events_dict(labels, s.cfg, columns=columns)
+    s.event_columns = columns
     per_asset: dict[str, int] = {}
     for eid in s.events:
         asset = eid.split("_")[0]
@@ -675,7 +747,8 @@ def materialize(
     Args:
         session_id: From create_session.
         kind: "event" (one row per event), "tumbling" or "sliding".
-        sources: Channels to aggregate. Defaults to all numeric columns.
+        sources: Raw channels to aggregate, besides the features in feature_names.
+            Defaults to all numeric columns.
         aggregators: e.g. ["mean", "std", "min", "max"]. Defaults to those four.
         feature_names: Derived features to include, or "__all__" for all of them.
         every: Window stride for tumbling/sliding windows, e.g. "1h".
@@ -706,6 +779,15 @@ def materialize(
         resolved_features = list(feature_names)
         feature_count = len(resolved_features)
 
+    if sources:
+        # Here `sources` means raw channels, but the materializers read it as every
+        # column to aggregate: left out of it, a requested feature is dropped silently.
+        wanted = s.features.names() if resolved_features is None else resolved_features
+        sources = [c for c in sources if c not in wanted]
+        to_aggregate: list[str] | None = [*sources, *wanted]
+    else:
+        sources = to_aggregate = None
+
     aggs = aggregators or ["mean", "std", "min", "max"]
     unknown_aggs = [a for a in aggs if a not in s.aggregators]
     if unknown_aggs:
@@ -720,7 +802,7 @@ def materialize(
     label_like.update(getattr(events, "label_cols", ()))
     n_sources = (
         len(sources)
-        if sources
+        if sources is not None
         else sum(
             1
             for n in schema.names()
@@ -754,17 +836,17 @@ def materialize(
             "InvalidArgument", f"Unknown kind {kind!r}.", "Use 'event', 'tumbling' or 'sliding'."
         )
 
-    df = materialize_frames(
-        events,
-        spec,
-        s.cfg,
-        sources=sources,
+    recipe: dict[str, Any] = dict(
+        spec=spec,
+        sources=to_aggregate,
         aggregators=aggs,
         feature_names=resolved_features,
-        feature_registry=s.features,
-        aggregator_registry=s.aggregators,
+        feature_registry=s.features.copy(),
+        aggregator_registry=s.aggregators.copy(),
     )
+    df = materialize_frames(events, cfg=s.cfg, **recipe)
     s.tables[table_name] = df
+    s.recipes[table_name] = recipe
     s.active_table = table_name
     s.invalidate_runs(table_name)
     for entry in s.ledger:
@@ -952,13 +1034,7 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
     key = _need_table(s, table)
     run = s.run_for(key)
     digest: dict[str, Any] = {"session_id": session_id, "table": key}
-    skipped: list[str] = []
-
-    for name in ("distributions", "importance", "pairwise", "separability"):
-        try:
-            run.run(name)
-        except Exception as exc:
-            skipped.append(f"{name}: {type(exc).__name__}: {exc}")
+    skipped = _run_all(run, ("distributions", "importance", "pairwise", "separability"))
     if skipped:
         digest["skipped"] = skipped
 
@@ -977,12 +1053,29 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
                 columns=["feature", *keep] if keep else None,
             )["rows"]
 
-    digest["weakest_pair"] = _weakest_pair(run)
-    digest["next"] = (
-        "Target the weakest pair: preview_feature candidates, create_feature the "
-        "survivors, materialize a new table, then score_features against this one."
-    )
+    weakest = digest["weakest_pair"] = _weakest_pair(run)
+    if (weakest.get("best_feature_auc") or 0) >= SEPARATES:
+        digest["next"] = (
+            "Every pair is already separated by a single feature, so new ones have little "
+            "to add. Look at the top features with get_result, then report."
+        )
+    else:
+        digest["next"] = (
+            "Target the weakest pair: preview_feature candidates, create_feature the "
+            "survivors, materialize a new table, then score_features against this one."
+        )
     return digest
+
+
+def _run_all(run, names: tuple[str, ...]) -> list[str]:
+    """Run each analysis, returning what failed and why: one must not cost the others."""
+    failed = []
+    for name in names:
+        try:
+            run.run(name)
+        except Exception as exc:
+            failed.append(f"{name}: {type(exc).__name__}: {exc}")
+    return failed
 
 
 def _separability_summary(run) -> dict[str, Any]:
@@ -1005,12 +1098,22 @@ def _weakest_pair(run) -> dict[str, Any]:
     if best.empty:
         return {}
     worst = best.loc[best["auc"].idxmin()]
+    if worst["auc"] >= SEPARATES:
+        interpretation = "Even the hardest pair is separated by a single feature."
+    elif worst["auc"] >= HELPS:
+        interpretation = (
+            "Some features separate this pair in part; a new feature aimed at it could add to them."
+        )
+    else:
+        interpretation = (
+            "No single feature separates this pair well; it is the most promising "
+            "target for a new feature."
+        )
     return {
         "class_a": str(worst["class_a"]),
         "class_b": str(worst["class_b"]),
         "best_feature_auc": render.jsonable(worst["auc"]),
-        "interpretation": "No single feature separates this pair well; it is the "
-        "most promising target for a new feature.",
+        "interpretation": interpretation,
     }
 
 
@@ -1043,26 +1146,21 @@ def score_features(
     s = _session(session_id)
     key = _need_table(s, table)
     run = s.run_for(key)
-    for name in ("separability", "importance", "pairwise"):
-        try:
-            run.run(name)
-        except Exception:
-            pass
-
+    skipped = _run_all(run, ("separability", "importance", "pairwise"))
     current = _separability_summary(run)
     out: dict[str, Any] = {
         "session_id": session_id,
         "table": key,
         "separability": current,
     }
+    if skipped:
+        out["skipped"] = skipped
 
     if baseline_table:
         base_key = _need_table(s, baseline_table)
         base_run = s.run_for(base_key)
-        try:
-            base_run.run("separability")
-        except Exception:
-            pass
+        if failed := _run_all(base_run, ("separability",)):
+            out["baseline_skipped"] = failed
         base = _separability_summary(base_run)
         out["baseline_table"] = base_key
         out["baseline_separability"] = base
@@ -1137,15 +1235,16 @@ def feature_ledger(session_id: str) -> dict:
 def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
     """Re-test on the held-out assets. Use once, at the end.
 
-    Everything before this measured performance on data you selected features
-    against. This is the only check against assets the exploration never saw.
+    Trains on the explored assets with the table's exact features, then scores
+    the held-out assets once. Everything before this measured performance on data
+    you selected features against; this is the only check on unseen assets.
 
     Args:
         session_id: From create_session (which must have been given holdout_assets).
         table: Which table's feature set to re-test. Defaults to the active one.
 
     Returns:
-        Separability measured on the held-out assets alone.
+        Balanced accuracy on the held-out assets, with a p-value and a verdict.
     """
     s = _session(session_id)
     if not s.holdout_assets:
@@ -1161,34 +1260,20 @@ def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
     if held.is_empty():
         raise ToolError("NotFound", "No labelled events belong to the held-out assets.")
 
-    events = build_events_dict(held, s.cfg)
-    spec_df = s.tables[key]
-    feature_cols = [c for c in s.features.names()]
-    aggs = sorted(
-        {c.split("__")[-1] for c in spec_df.columns if "__" in c} & set(s.aggregators.names())
-    )
-    df = materialize_frames(
-        events,
-        WindowSpec.event(),
-        s.cfg,
-        aggregators=aggs or ["mean", "std", "min", "max"],
-        feature_names=feature_cols or [],
-        feature_registry=s.features,
-        aggregator_registry=s.aggregators,
-    )
-    from tessa.run import Run
-
-    holdout_run = Run(df, target_col=s.cfg.class_col, cfg=s.cfg, label_cols=events.label_cols)
+    events = build_events_dict(held, s.cfg, columns=s.event_columns)
+    df = materialize_frames(events, cfg=s.cfg, **s.recipes[key])
     try:
-        holdout_run.run("separability")
+        result = holdout_test(s.run_for(key).ctx, df)
     except Exception as exc:
         raise ToolError("AnalysisSkipped", f"Could not evaluate the holdout: {exc}")
     return {
         "session_id": session_id,
         "holdout_assets": list(s.holdout_assets),
-        "n_events": df.height,
-        "separability": _separability_summary(holdout_run),
-        "note": "Measured on assets excluded from every earlier step.",
+        "table": key,
+        "n_events": len(events),
+        "holdout": {k: render.jsonable(v) for k, v in result.items()},
+        "note": "Trained on the explored assets, scored once on assets excluded from "
+        "every earlier step. Changing features after seeing this makes it optimistic too.",
     }
 
 
@@ -1201,7 +1286,7 @@ def save_run(session_id: str, name: str | None = None, table: str | None = None)
 
     Args:
         session_id: From create_session.
-        name: Run directory name. Defaults to a timestamp.
+        name: Run folder name, without path separators. Defaults to a timestamp.
         table: Which table's results to save. Defaults to the active one.
 
     Returns:
@@ -1216,7 +1301,10 @@ def save_run(session_id: str, name: str | None = None, table: str | None = None)
             "No analyses have been run on this table.",
             "Call run_analysis or characterize_classes first.",
         )
-    store = ResultStore(Path(s.cfg.output_dir) / "runs")
+    runs = Path(s.cfg.output_dir) / "runs"
+    if name is not None and _inside(runs, name, "name").resolve().parent != runs.resolve():
+        raise ToolError("InvalidArgument", f"name {name!r} contains a path separator.")
+    store = ResultStore(runs)
     path = store.save_run(
         run.ctx.results,
         s.cfg,
@@ -1244,7 +1332,7 @@ def write_report(session_id: str, path: str | None = None, table: str | None = N
 
     Args:
         session_id: From create_session.
-        path: Destination file. Defaults to <output_dir>/report.html.
+        path: File name ending in .html, inside output_dir. Defaults to report.html.
         table: Which table's results to report. Defaults to the active one.
 
     Returns:
@@ -1259,7 +1347,9 @@ def write_report(session_id: str, path: str | None = None, table: str | None = N
             "No analyses have been run on this table.",
             "Call run_analysis or characterize_classes first.",
         )
-    out = Path(path) if path else Path(s.cfg.output_dir) / "report.html"
+    out = _inside(s.cfg.output_dir, path or "report.html", "path")
+    if out.suffix.lower() != ".html":
+        raise ToolError("InvalidArgument", f"path {path!r} does not end in .html.")
     out.parent.mkdir(parents=True, exist_ok=True)
     written = run.report(out)
     return {"session_id": session_id, "path": str(written)}
@@ -1297,13 +1387,17 @@ def call_tool(name: str, arguments: dict[str, Any]) -> dict:
     """Dispatch by name, validating the arguments against the signature."""
     fn = TOOLS_BY_NAME.get(name)
     if fn is None:
-        return ToolError(
+        rejected = ToolError(
             "UnknownTool", f"No tool named {name!r}.", f"Available tools: {sorted(TOOLS_BY_NAME)}."
         ).payload()
+        tracing.record_failure(name, arguments, rejected)
+        return rejected
     try:
         inspect.signature(fn).bind(**arguments)
     except TypeError as exc:
-        return ToolError(
+        rejected = ToolError(
             "InvalidArgument", f"{name}: {exc}", f"Signature: {name}{inspect.signature(fn)}"
         ).payload()
+        tracing.record_failure(name, arguments, rejected)
+        return rejected
     return fn(**arguments)

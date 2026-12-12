@@ -7,7 +7,9 @@ from dataclasses import dataclass, field
 
 import pytest
 
+from tessa.ai import tools
 from tessa.ai.loop import BackendTurn, ToolCall, parse_arguments, run_loop
+from tessa.ai.session import drop_session
 
 
 @dataclass
@@ -106,6 +108,27 @@ def test_all_results_from_one_turn_go_back_together():
     batches = [m for m in backend.seen_messages[-1] if m.get("role") == "tool_batch"]
     assert len(batches) == 1
     assert [r["id"] for r in batches[0]["content"]] == ["a", "b", "c"]
+
+
+def test_calls_in_one_turn_run_in_order(synthetic_root, synthetic_labels):
+    """The prompt promises this, so that a model can send a chain in one turn."""
+    sid = tools.create_session(data_root=str(synthetic_root), labels_path=str(synthetic_labels))[
+        "session_id"
+    ]
+    chain = [
+        _call("build_events", {"session_id": sid}, "c1"),
+        _call("seed_builtin_features", {"session_id": sid, "kinds": ["diff1"]}, "c2"),
+        _call("materialize", {"session_id": sid, "feature_names": ["vibration__diff1"]}, "c3"),
+    ]
+    failed = []
+    run_loop(
+        StubBackend([BackendTurn(tool_calls=chain), BackendTurn(text="done")]),
+        "sys",
+        "go",
+        on_event=lambda kind, p: failed.append(p["failed"]) if kind == "result" else None,
+    )
+    drop_session(sid)
+    assert failed == [False, False, False]  # each needs the one before it
 
 
 def test_unknown_tool_comes_back_as_a_recoverable_error():

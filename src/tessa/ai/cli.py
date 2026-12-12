@@ -20,9 +20,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from tessa.ai import tools
+from tessa.ai import tools, tracing
 from tessa.ai.backend_openai import DEFAULT_MAX_TOKENS, PROVIDERS
 from tessa.ai.loop import run_loop
+from tessa.ai.prepare import prepare
 from tessa.ai.prompts import opening_message, system_prompt
 
 __all__ = ["main", "run_offline_script"]
@@ -282,6 +283,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run a fixed tool script with no model. Verifies the install for free.",
     )
+    parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="Run the setup and a first analysis before the model starts, saving it about "
+        "6 turns. No holdout assets are reserved.",
+    )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="Send prompts, tool calls and results to Langfuse (needs LANGFUSE_* variables).",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
 
@@ -303,6 +315,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--goal is required unless --offline is set")
 
     try:
+        if args.trace:
+            tracing.enable()
         backend, context = _build_backend(args)
     except RuntimeError as exc:
         print(f"\n{exc}\n", file=sys.stderr)
@@ -315,14 +329,31 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  goal: {args.goal}")
     print(_RULE)
 
-    result = run_loop(
-        backend,
-        system_prompt(),
-        opening_message(args.goal, args.data_root, args.labels),
-        max_turns=args.max_turns,
-        context_tokens=context,
-        on_event=_on_event(args.verbose),
-    )
+    with tracing.run_trace(backend.name, backend.model, args.goal) as root:
+        if args.prepare:
+            prepared = prepare(args.data_root, args.labels)
+            opening = opening_message(
+                args.goal, args.data_root, args.labels, prepared, args.max_turns
+            )
+        else:
+            opening = opening_message(args.goal, args.data_root, args.labels)
+        result = run_loop(
+            backend,
+            system_prompt(),
+            opening,
+            max_turns=args.max_turns,
+            context_tokens=context,
+            on_event=_on_event(args.verbose),
+        )
+        root.update(
+            output=result.final_text,
+            metadata={
+                "turns": result.turns,
+                "tool_calls": result.tool_calls,
+                "stopped_because": result.stopped_because,
+            },
+            **({"level": "ERROR", "status_message": result.error} if result.error else {}),
+        )
 
     print(f"\n{_RULE}")
     print(

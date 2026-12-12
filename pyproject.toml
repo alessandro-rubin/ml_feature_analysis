@@ -36,6 +36,8 @@ dev = ["pytest>=8.0", "ruff>=0.5"]
 # path; the names now split along credential lines.
 ai = ["openai>=1.50.0", "mcp>=1.2.0", "python-dotenv>=1.0.0"]
 ai-anthropic = ["anthropic>=0.69.0"]
+# Langfuse tracing of agent runs (`tessa-agent --trace`).
+observability = ["langfuse>=5.3"]
 all = [
     "lightgbm>=4.0",
     "xgboost>=2.0",
@@ -51,6 +53,7 @@ all = [
 
 [project.scripts]
 tessa-agent = "tessa.ai.cli:main"
+tessa-eval = "tessa.ai.evals.runner:main"
 tessa-mcp = "tessa.ai.mcp_server:main"
 tessa-dashboard = "tessa.dashboard.cli:main"
 

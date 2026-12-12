@@ -6,11 +6,15 @@ This is the offline proof that an AI-authored feature reaches the analyses.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from tessa.ai import tools
+from tessa.ai.demo_data import generate
 from tessa.ai.session import drop_session
+from tessa.run import Run
 
 
 def _ok(payload: dict) -> dict:
@@ -272,7 +276,7 @@ def test_pairwise_exposes_pairs_long(built):
     assert "pairs" not in listing["frames_available"]
 
 
-def test_characterize_classes_returns_a_digest(built):
+def test_characterize_classes_returns_a_digest(built, quick_separability):
     _ok(tools.materialize(built))
     out = _ok(tools.characterize_classes(built))
     assert "verdict" in out["separability"]
@@ -282,7 +286,7 @@ def test_characterize_classes_returns_a_digest(built):
 # ── the whole point: an invented feature measurably helps ────────────────────
 
 
-def test_invented_feature_flips_the_separability_verdict(built):
+def test_invented_feature_flips_the_separability_verdict(built, quick_separability):
     """The whole thesis, end to end.
 
     The fixture's classes share every marginal statistic by construction, so a
@@ -356,9 +360,61 @@ def test_save_run_before_any_analysis_is_an_error(built):
 def test_write_report_produces_html(built, tmp_path):
     _ok(tools.materialize(built))
     _ok(tools.run_analysis(built, "importance"))
-    out = _ok(tools.write_report(built, path=str(tmp_path / "r.html")))
-    assert (tmp_path / "r.html").read_text().lstrip().lower().startswith("<!doctype html")
+    out = _ok(tools.write_report(built, path="r.html"))
+    report = tmp_path / "out" / "r.html"
+    assert report.read_text().lstrip().lower().startswith("<!doctype html")
     assert out["path"].endswith("r.html")
+
+
+# ── a model must not reach the user's other files ────────────────────────────
+
+
+def test_a_report_cannot_overwrite_another_file(built, tmp_path):
+    _ok(tools.materialize(built))
+    _ok(tools.run_analysis(built, "distributions"))
+    notes = tmp_path / "notes.html"
+    notes.write_text("mine")
+    for path in (str(notes), "../notes.html", ".", "run.py"):
+        assert tools.write_report(built, path=path)["error"]["type"] == "InvalidArgument"
+    assert notes.read_text() == "mine"
+
+
+@pytest.mark.parametrize("name", ["../../escaped", "a/b", "..", "."])
+def test_a_run_cannot_be_saved_elsewhere(built, name):
+    _ok(tools.materialize(built))
+    _ok(tools.run_analysis(built, "distributions"))
+    assert tools.save_run(built, name=name)["error"]["type"] == "InvalidArgument"
+
+
+def test_only_the_user_can_allow_writing_outside_the_working_directory(
+    synthetic_root, tmp_path, monkeypatch
+):
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.delenv("TESSA_OUTPUT_ROOT")
+    for output_dir in (str(elsewhere), "../elsewhere"):
+        err = tools.create_session(str(synthetic_root), output_dir=output_dir)["error"]
+        assert err["type"] == "InvalidArgument" and "TESSA_OUTPUT_ROOT" in err["hint"]
+    drop_session(_ok(tools.create_session(str(synthetic_root)))["session_id"])
+
+    monkeypatch.setenv("TESSA_OUTPUT_ROOT", str(tmp_path))
+    drop_session(
+        _ok(tools.create_session(str(synthetic_root), output_dir=str(elsewhere)))["session_id"]
+    )
+
+
+def test_written_paths_stay_relative(synthetic_root, synthetic_labels, tmp_path, monkeypatch):
+    """An absolute path would put the user's home folder into the conversation."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TESSA_OUTPUT_ROOT")
+    sid = _ok(tools.create_session(str(synthetic_root), str(synthetic_labels)))["session_id"]
+    _ok(tools.build_events(sid))
+    _ok(tools.materialize(sid))
+    _ok(tools.run_analysis(sid, "distributions"))
+    for out in (tools.write_report(sid), tools.save_run(sid, name="one")):
+        assert tmp_path.name not in _ok(out)["path"]
+    drop_session(sid)
 
 
 # ── dispatch ─────────────────────────────────────────────────────────────────
@@ -378,6 +434,82 @@ def test_every_tool_has_a_docstring_with_args_and_returns():
         params = [p for p in tools.inspect.signature(fn).parameters]
         if params:
             assert "Args:" in doc, fn.__name__
+
+
+@pytest.mark.parametrize(
+    "auc,says", [(1.0, "separated by a single"), (0.8, "in part"), (0.6, "No single feature")]
+)
+def test_the_advice_fits_the_evidence(auc, says):
+    """It used to say that nothing separates the pair, whatever the AUC."""
+    pairs = pd.DataFrame(
+        {"class_a": ["x", "x"], "class_b": ["y", "y"], "auc": [0.5, auc], "feature": ["f", "g"]}
+    )
+    run = SimpleNamespace(ctx=SimpleNamespace(results={"pairwise": {"pairs_long": pairs}}))
+    pair = tools._weakest_pair(run)
+    assert pair["best_feature_auc"] == auc and says in pair["interpretation"]
+
+
+def test_score_features_says_which_analysis_failed(built, monkeypatch, quick_separability):
+    _ok(tools.materialize(built))
+    _ok(tools.materialize(built, table_name="other"))
+    real = Run.run
+
+    def run(self, name, **kwargs):
+        if name == "separability":
+            raise ValueError("simulated")
+        return real(self, name, **kwargs)
+
+    monkeypatch.setattr(Run, "run", run)
+    out = _ok(tools.score_features(built, table="other", baseline_table="baseline"))
+    assert out["skipped"] == ["separability: ValueError: simulated"]
+    assert out["baseline_skipped"] == out["skipped"]
+
+
+# ── lists sent as text ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "sent,columns",
+    [
+        ('["vibration", "pressure"]', {"vibration__mean", "pressure__mean"}),
+        ("['vibration', 'pressure']", {"vibration__mean", "pressure__mean"}),
+        ("vibration", {"vibration__mean"}),
+        ("", {"vibration__mean", "pressure__mean", "temperature__mean"}),
+    ],
+)
+def test_a_list_sent_as_text_is_read_as_a_list(built, sent, columns):
+    out = _ok(tools.materialize(built, sources=sent, aggregators='["mean"]'))
+    assert {c for c in out["columns_sample"] if c.endswith("__mean")} == columns
+
+
+@pytest.mark.parametrize("sent", ["__all__", '["__all__"]', ["__all__"]])
+def test_all_features_can_be_requested_in_any_form(built, sent):
+    _ok(tools.seed_builtin_features(built, sources='["vibration"]', kinds="diff1"))
+    out = _ok(tools.materialize(built, feature_names=sent))
+    assert "vibration__diff1__mean" in out["columns_sample"]
+
+
+@pytest.mark.parametrize("feature_names", [["vibration__jerk"], "__all__"])
+def test_narrowing_the_sources_keeps_the_requested_features(built, feature_names):
+    """The feature used to vanish while the ledger said it was in the table."""
+    _ok(
+        tools.create_feature(
+            built, "vibration__jerk", 'pl.col("vibration").diff().abs()', rationale="ordering"
+        )
+    )
+    for sources in (["vibration"], ["vibration", "vibration__jerk"]):
+        out = _ok(
+            tools.materialize(
+                built, sources=sources, aggregators=["mean"], feature_names=feature_names
+            )
+        )
+        means = [c for c in out["columns_sample"] if c.endswith("__mean")]
+        assert sorted(means) == ["vibration__jerk__mean", "vibration__mean"]
+
+
+def test_an_unknown_feature_sent_as_text_is_named_whole(built):
+    err = tools.materialize(built, feature_names='["nope"]')["error"]
+    assert "['nope']" in err["message"]
 
 
 # ── holdout ──────────────────────────────────────────────────────────────────
@@ -410,7 +542,38 @@ def test_holdout_assets_are_hidden_then_usable_for_confirmation(
         out = _ok(tools.confirm_on_holdout(sid))
         assert out["holdout_assets"] == ["A3"]
         assert out["n_events"] == 8  # A3 only
-        assert "cv_balanced_accuracy" in out["separability"]
+        assert out["holdout"]["balanced_accuracy"] >= 0.75
+        assert out["holdout"]["n_training_rows"] == 16  # A1 and A2
+    finally:
+        drop_session(sid)
+
+
+def test_holdout_scores_the_chosen_table_not_everything_registered(tmp_path):
+    """The raw aggregates are blind here; a registered feature must not rescue them."""
+    # One miss among a single asset's 8 events is already p > 0.05: hold out two.
+    root, labels = generate(tmp_path / "data", assets=[f"A{i}" for i in range(1, 7)])
+    sid = _ok(
+        tools.create_session(
+            data_root=str(root),
+            labels_path=str(labels),
+            output_dir=str(tmp_path / "out"),
+            holdout_assets=["A5", "A6"],
+        )
+    )["session_id"]
+    try:
+        _ok(tools.build_events(sid))
+        jerk = dict(expression='pl.col("vibration").diff().abs()', rationale="ordering")
+        _ok(tools.create_feature(sid, "vibration__jerk", **jerk))
+        _ok(tools.materialize(sid, sources=["vibration"], table_name="blind"))
+        _ok(tools.materialize(sid, feature_names=["vibration__jerk"], table_name="sighted"))
+        _ok(tools.drop_feature(sid, "vibration__jerk"))
+
+        blind = _ok(tools.confirm_on_holdout(sid, table="blind"))["holdout"]
+        assert blind["n_features"] == 4
+        assert blind["verdict"] == "not confirmed"
+        # A table outlives the features it was built from.
+        sighted = _ok(tools.confirm_on_holdout(sid, table="sighted"))["holdout"]
+        assert sighted["verdict"] == "confirmed"
     finally:
         drop_session(sid)
 

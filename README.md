@@ -44,9 +44,13 @@ uv sync                  # .venv with tessa + Jupyter, pinned by uv.lock
 uv run jupyter lab       # or open notebooks/ in VS Code and pick .venv as kernel
 ```
 
-`notebooks/01_tp_vs_fp.ipynb` runs end to end on generated example data;
-fill in its settings cell (data root, label sheet, column names) to point it
-at yours. See `templates/analysis-project/README.md`.
+`notebooks/01_anomaly_vs_normal.ipynb` runs end to end on real data: fault
+run-ups vs normal operation in wind-turbine SCADA data (Wind Farm A of the
+[CARE to Compare](https://doi.org/10.3390/data9120138) benchmark, downloaded
+from Zenodo on the first run). Besides the verdict it walks through the checks
+that keep one honest: a label leak, a seasonal confounder, a corrected
+representation. Fill in its settings cell (data root, label sheet, column
+names) to point it at yours. See `templates/analysis-project/README.md`.
 
 **Add tessa to an existing project:**
 
@@ -100,7 +104,8 @@ src/tessa/
   results/           # AnalysisResult, ResultStore, UI-independent figures,
                      # static HTML report
   dashboard/         # streamlit run browser over a ResultStore (tessa-dashboard)
-  examples.py        # example data store + label sheet for tutorials
+  examples/          # example stores + label sheets: real wind-turbine data
+                     # (fetch_wind_farm_a, CARE to Compare) and a synthetic one
   ai/                # optional: LLM agent that can invent features
                      # (tools, expression sandbox, agent loop, local-server
                      # checks, MCP server, CLI)
@@ -184,6 +189,29 @@ found for its window, the fraction of the window they cover, and why an event
 cannot be loaded; `ds.available(labels)` keeps the loadable rows and warns
 about the rest. Both work from file names alone (`asset_loader.file_catalog`);
 `check="rows"` also scans the timestamp column to catch gaps inside files.
+
+### Large stores: memory
+
+The materialisers (`to_period`, `materialize`) read and reduce events in
+batches, so peak memory follows the batch, not the number of events: hundreds
+of assets need not fit in memory together. Two `Config` settings bound a batch:
+
+```python
+cfg = Config(
+    data_root="data/",
+    events_per_batch=8,      # events at once; default: the polars thread pool size
+    memory_budget="8GB",     # estimated working set per batch; default "auto"
+)                            # (half the physical memory), None for no cap
+```
+
+Before reading anything, each event is sized from file names and parquet
+footers: rows in its window x numeric columns reduced (signals plus derived
+features) x 32 bytes, the measured working set of loading, joining, sorting and
+window features. Long windows, high sampling rates or many derived features
+therefore mean fewer events per batch; an event above the budget on its own is
+collected alone, with a warning. Reading only the analysed signals
+(`ds.events(labels, columns=[...])`) shrinks every event further. See
+`tessa.features.batching`.
 
 ### Notebook-first API (`Run`)
 
@@ -283,7 +311,7 @@ v0.3. The toolkit covers the full mission scope:
 
 - **Foundation** — `Config`, per-event lazy loader + builder, pluggable
   label sources (Excel), feature/aggregator registries, per-sample /
-  windowed / period materializers (parallel `collect_all`), pluggable
+  windowed / period materializers (parallel, memory-bounded batches), pluggable
   analysis module with a DAG runner.
 - **Supervised** — importance (rank-blended), distributions, pairwise,
   classifier / cross-validated classifier (grouped CV), importance

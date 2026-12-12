@@ -15,8 +15,8 @@ them straight from Python with no model at all.
 | Route | Model | Needs |
 |---|---|---|
 | **MCP client** (Claude Desktop, Claude Code, Cline, Zed, …) | whatever the client uses | no API key of your own |
-| **`tessa-agent --provider groq`** (default) | open-weight, via Groq | `GROQ_API_KEY` |
-| **`tessa-agent --provider openrouter`** | any frontier model, Claude included | `OPENROUTER_API_KEY` |
+| **`tessa-agent --provider groq`** (default) | open-weight, via Groq (paid tier) | `GROQ_API_KEY` |
+| **`tessa-agent --provider openrouter`** | a free model, or any other with `--model` | `OPENROUTER_API_KEY` |
 | **`tessa-agent --provider openai`** | OpenAI models | `OPENAI_API_KEY` |
 | **`tessa-agent --provider anthropic`** | Claude | `ANTHROPIC_API_KEY` |
 | **`tessa-agent --provider ollama`** (or `lmstudio`, `llamacpp`, `vllm`) | open-weight, on your own machine | a local server; see [Running with a local model](#running-with-a-local-model) |
@@ -25,6 +25,13 @@ them straight from Python with no model at all.
 MCP is a protocol, not a vendor. Running `tessa-mcp` and connecting Claude
 Desktop means *that client's* model drives the tools — so a Claude subscription
 is enough and no API key is involved.
+
+To try it at no cost, use `--provider openrouter`. Its default model is free, at
+50 requests a day (one per turn, so add `--max-turns 15`) or 1,000 once the
+account has bought $10 of credit. **NVIDIA logs what the free model is sent and
+uses it to improve its products: synthetic or public data only.** Groq's free
+tier is too small for this agent, at 8,000 tokens a minute against roughly 5,000
+or more per call.
 
 ### Install
 
@@ -417,8 +424,12 @@ What it does **not** defend against is expressions that are merely ruinous:
 Cost is bounded by previewing on one event and by the column budget, not by the
 compiler.
 
-Finally: the process runs with your filesystem privileges and the tools accept
-model-supplied paths. Do not expose `tessa-mcp` over an untrusted transport.
+**Writing is confined.** Reports and saved runs go below the working directory, or
+below `TESSA_OUTPUT_ROOT` if you set it. The model cannot name a place outside.
+
+Reading is not: the process runs with your filesystem privileges, and the tools
+accept model-supplied paths to data and label files. Do not expose `tessa-mcp` over
+an untrusted transport.
 
 ### The column budget
 
@@ -465,8 +476,10 @@ way are optimistic. Three things push back:
 2. Cross-validation folds are **grouped by asset**, so scores describe unseen
    *assets*, not unseen events, and a feature that memorizes an asset is punished.
 3. `holdout_assets` on `create_session` hides assets from the entire exploration,
-   and `confirm_on_holdout` re-tests on them once at the end. **This is the only
-   one that actually resolves the problem**; the first two only reduce it.
+   and `confirm_on_holdout` trains on the explored assets and scores the hidden
+   ones once at the end, with the same features as the table being confirmed.
+   **This is the only one that actually resolves the problem**; the first two
+   only reduce it.
 
 ```python
 tools.create_session(data_root="data", labels_path="labels.xlsx",
@@ -475,8 +488,8 @@ tools.create_session(data_root="data", labels_path="labels.xlsx",
 tools.confirm_on_holdout(sid)   # once, at the end
 ```
 
-Note that a holdout of a single asset yields an ungrouped CV estimate, and the
-library will warn accordingly.
+The verdict is `confirmed` or `not confirmed`. A small holdout can only give a
+weak answer: the p-value counts events, so reserve enough of them in each class.
 
 ---
 
@@ -509,13 +522,25 @@ differs between servers is checked before the run, by `local.py`.
 | `tools.py` | The 20 tool functions |
 | `schemas.py` | Schema derivation + per-provider adapters |
 | `prompts.py` | System prompt and exploration playbook |
+| `prepare.py` | The fixed first steps, run before the model (`--prepare`) |
 | `loop.py` | Provider-neutral agent loop, including context-window compaction |
 | `backend_openai.py` | Groq / OpenRouter / OpenAI / Ollama / LM Studio / llama.cpp / vLLM |
 | `local.py` | Preflight check of a local server: model, tool support, context window |
 | `backend_anthropic.py` | Claude (`claude-opus-5`) |
 | `cli.py` | `tessa-agent`, including `--offline` |
+| `tracing.py` | Optional Langfuse tracing (`--trace`) |
+| `evals/` | `tessa-eval`: tasks with known answers, contenders, scoring |
 | `mcp_server.py` | `tessa-mcp` |
 | `demo_data.py` | Synthetic data where aggregates are provably blind |
+
+### Skipping the setup
+
+`tessa-agent --prepare` runs the first steps of the playbook before the model
+starts: session, description, events, stock features, a `baseline` table and its
+characterization. The results go into the first message, which also states the turn
+limit. This saves about 6 turns. If a step fails, the model is told where and
+carries on. No holdout assets are reserved, so leave `--prepare` out if you want
+the model to end with `confirm_on_holdout`.
 
 ### Loop behaviour
 
@@ -525,6 +550,9 @@ differs between servers is checked before the run, by `local.py`.
   on a call it cannot get right.
 - All tool results from one assistant turn are returned together; splitting them
   teaches a model to stop making parallel calls.
+- Calls from one turn run in the order given, and the prompt asks the model to
+  send whole chains at once. Turns are what costs: each resends the conversation,
+  and free tiers count requests.
 - Arguments are always parsed as JSON, never string-matched.
 - Payloads are truncated to 20 KB before entering context, or to half the room
   left in the context window when one is set.
@@ -537,6 +565,84 @@ differs between servers is checked before the run, by `local.py`.
   on the safe side for this JSON-heavy traffic.
 - A model call that raises ends the run with `stopped_because="backend_error"`
   instead of an exception, so a server crash late in a run keeps what was done.
+
+---
+
+## Tracing a run
+
+`--trace` sends a run to [Langfuse](https://langfuse.com): every model call with
+its prompt, reasoning, tokens and cost, and every tool call with its arguments,
+result and errors.
+
+```bash
+uv sync --all-extras                # or add: --extra observability
+# .env: LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASE_URL
+uv run --env-file .env tessa-agent --data-root ./demo_data --make-demo \
+  --goal "What separates calm from jittery events?" --trace
+```
+
+Tracing is off unless asked for, even when the credentials are set, because a
+trace holds full prompts, tool results and file paths. **Do not trace
+confidential data to a server you do not control.** For the MCP server or a
+notebook, where there is no flag, set `TESSA_TRACE=1` instead.
+
+Tool calls are recorded in the `@tool` wrapper rather than in the agent loop, so
+every driver is covered. A run that dies on an API error keeps the steps before it.
+
+---
+
+## Evals: is the agent worth it?
+
+`tessa-eval` puts the agent and pipelines without AI on the same questions with
+known answers, and scores each on assets it never saw:
+
+```bash
+uv run tessa-eval run raw stock search oracle               # no AI, about 10 minutes
+uv run --env-file .env tessa-eval run openrouter --max-requests 50 --trace
+uv run tessa-eval report
+```
+
+Each task is a generator, so every seed is a fresh dataset.
+
+| Task | What it tests | Solved without AI? |
+|---|---|---|
+| `ordering` | control: the stock features are enough | yes |
+| `lead_lag` | which of two channels moves first | by `search` |
+| `ratio` | a channel that only means something given another | by `search` |
+| `efficiency` | what three channels mean together (a pump's efficiency) | **no** |
+| `leak` | refusing a channel filled in after the fact | **no** |
+| `null` | random labels: the right answer is "not separable" | yes |
+
+| Contender | |
+|---|---|
+| `raw`, `stock` | the plain aggregates, then with the stock features |
+| `search` | brute force over ratios and lagged products of two channels |
+| `oracle` | the known answer, to prove that a task can be solved |
+| `provider[:model]` | the agent, e.g. `openrouter:qwen/qwen3.8-27b` |
+
+A model has to beat `search`, which takes two seconds and costs nothing, so
+**`efficiency` and `leak` are the tasks to watch**.
+
+**Scoring** is done in code, with no model as a judge. A contender names a verdict
+and the table it would use on new data. That table is rebuilt, trained on the
+visible assets and scored on the hidden ones. Delivering nothing usable scores as
+guessing (0.5). Provider errors are counted separately and are not scored.
+
+**The agent starts from a first analysis.** The setup leaves little to decide and
+would cost a model about 6 turns, so it is run beforehand and the results go into
+the first message. `--own-setup` makes the model do it; those runs are reported
+as a separate contender.
+
+**Running on a free quota.** Results are appended to `outputs/evals/results.jsonl`,
+finished runs are skipped and failed ones retried, so run the same command again
+the next day. `--max-requests` starts no run that could exceed the number given; a
+run takes up to `--max-turns` + 1 requests (10 by default, 16 with `--own-setup`).
+Each model run records a fingerprint of the system prompt and the tool
+descriptions; after changing those, earlier runs stay in the file but no longer
+count. A change in what a tool *does* is not detected: use another `--out` then.
+
+Three seeds show large differences only. Read the lowest and highest values, not
+just the mean, before calling one model better than another.
 
 ---
 

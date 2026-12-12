@@ -162,15 +162,17 @@ class FeatureRegistry:
         Returns
         -------
         list of FeatureSpec
-            Specs ordered such that every spec appears after each of its
-            registered dependencies.
+            Specs in the order requested, or registered, except that every spec
+            appears after each of its registered dependencies.
 
         Raises
         ------
         ValueError
             If a cycle is detected in the dependency graph.
         """
-        wanted = set(self._specs) if names is None else set(names)
+        # Not a set: its order changes from one process to the next, and with it the
+        # column order of the table and the results of every seeded random forest.
+        wanted = dict.fromkeys(self._specs if names is None else names)
         ordered: list[FeatureSpec] = []
         seen: set[str] = set()
         in_progress: set[str] = set()

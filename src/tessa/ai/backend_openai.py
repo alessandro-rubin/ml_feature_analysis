@@ -79,16 +79,17 @@ PROVIDERS: dict[str, Provider] = {
         name="groq",
         base_url="https://api.groq.com/openai/v1",
         key_env="GROQ_API_KEY",
-        default_model="llama-3.3-70b-versatile",
-        note="Fast and free-tier friendly; solid tool calling for an open-weight model.",
+        default_model="openai/gpt-oss-120b",
+        note="Fast. The free tier's 8,000 tokens a minute fit about one call of this "
+        "agent, so a run needs a paid tier.",
     ),
     "openrouter": Provider(
         name="openrouter",
         base_url="https://openrouter.ai/api/v1",
         key_env="OPENROUTER_API_KEY",
-        default_model="anthropic/claude-sonnet-4.5",
-        note="One key, many models — including frontier ones. Reliability tracks "
-        "whichever model you route to.",
+        default_model="nvidia/nemotron-3-ultra-550b-a55b:free",
+        note="One key, many models — including frontier ones. The default costs nothing "
+        "(50 requests a day without credit), but NVIDIA logs what it is sent.",
     ),
     "openai": Provider(
         name="openai",

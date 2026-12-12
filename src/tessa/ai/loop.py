@@ -13,6 +13,8 @@ Invariants worth naming, because they are the ones a hand-rolled loop gets wrong
   across messages teaches the model to stop making parallel calls. The old
   prompt instructed "Call tools ONE AT A TIME" — throwing away parallelism to
   avoid a bug rather than fixing it.
+* **Calls from one turn run in the order given.** The system prompt tells the model
+  to rely on it and send whole chains (build, materialize, characterize) at once.
 * **Arguments are always parsed as JSON**, never string-matched. Models differ in
   how they escape strings inside tool arguments.
 * **A bounded context window is respected, not overrun.** Given
@@ -31,6 +33,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from tessa.ai import tools as tool_module
+from tessa.ai import tracing
 from tessa.ai.render import BYTE_CAP
 
 __all__ = [
@@ -156,18 +159,15 @@ def _truncate(payload: str, cap: int = BYTE_CAP) -> str:
 def _execute(call: ToolCall, cap: int = BYTE_CAP) -> tuple[str, bool]:
     """Run one tool call, returning its serialized result and whether it failed."""
     if call.parse_error:
-        return (
-            json.dumps(
-                {
-                    "error": {
-                        "type": "MalformedArguments",
-                        "message": call.parse_error,
-                        "hint": "Send the arguments as a JSON object.",
-                    }
-                }
-            ),
-            True,
-        )
+        rejected = {
+            "error": {
+                "type": "MalformedArguments",
+                "message": call.parse_error,
+                "hint": "Send the arguments as a JSON object.",
+            }
+        }
+        tracing.record_failure(call.name, call.raw_arguments, rejected)
+        return json.dumps(rejected), True
     result = tool_module.call_tool(call.name, call.arguments)
     failed = isinstance(result, dict) and "error" in result
     return _truncate(json.dumps(result, default=str), cap), failed
@@ -235,6 +235,23 @@ class _ContextBudget:
                     "larger context window."
                 },
             )
+
+
+def _complete(backend: Backend, system: str, messages: list[dict], schemas: list) -> BackendTurn:
+    """One model call, recorded as a generation when tracing is on."""
+    with tracing.observe(
+        "decide-next-step",
+        as_type="generation",
+        model=backend.model,
+        input={"messages": [{"role": "system", "content": system}, *messages], "tools": schemas},
+    ) as obs:
+        turn = backend.complete(system, messages, schemas)
+        obs.update(
+            output=tracing.assistant_message(turn),
+            metadata={"stop_reason": turn.stop_reason},
+            **tracing.usage_fields(turn),
+        )
+    return turn
 
 
 def run_loop(
@@ -324,7 +341,7 @@ def run_loop(
             break
 
         try:
-            turn = backend.complete(system, messages, schemas)
+            turn = _complete(backend, system, messages, schemas)
         except Exception as exc:  # a dead server must not discard the run so far
             error = f"{type(exc).__name__}: {exc}"
             stopped = "backend_error"
@@ -405,7 +422,7 @@ def _wrap_up(backend: Backend, system: str, messages: list[dict], emit) -> str:
         }
     ]
     try:
-        turn = backend.complete(system, closing, [])
+        turn = _complete(backend, system, closing, [])
     except Exception as exc:  # a failed wrap-up must not mask the real result
         emit("error", {"message": f"wrap-up turn failed: {exc}"})
         return ""
