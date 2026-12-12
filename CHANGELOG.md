@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Fixed
+- **Results are reproducible again when a table has derived features.** Features
+  were materialized in the order of a Python set, which changes from one process to
+  the next. The table's column order changed with it, and so did every random
+  forest despite a fixed `random_state`: the same analysis gave a cross-validated
+  accuracy of 0.5625 in one run and 0.575 in the next. Features now keep the order
+  in which they were registered or requested.
 - **`characterize_classes` no longer misreads its own evidence.** It told the agent
   that no single feature separates the weakest pair, and to invent more, even when
   one separated it perfectly.

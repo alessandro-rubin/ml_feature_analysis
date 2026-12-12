@@ -150,3 +150,13 @@ def test_specs_returns_a_shallow_copy():
     specs = reg.specs()
     del specs["a"]
     assert "a" in reg
+
+
+def test_features_keep_their_order_so_that_results_are_reproducible():
+    """A set's order depends on the process, and a seeded forest on the column order."""
+    registry = FeatureRegistry()
+    names = [f"f{i}" for i in range(50)]
+    for name in names:
+        feature(name, deps=("x",), registry=registry)(lambda: pl.col("x"))
+    assert [s.name for s in registry.resolve()] == names
+    assert [s.name for s in registry.resolve(names[::-1])] == names[::-1]
