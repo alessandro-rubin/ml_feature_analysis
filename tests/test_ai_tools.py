@@ -276,7 +276,7 @@ def test_pairwise_exposes_pairs_long(built):
     assert "pairs" not in listing["frames_available"]
 
 
-def test_characterize_classes_returns_a_digest(built):
+def test_characterize_classes_returns_a_digest(built, quick_separability):
     _ok(tools.materialize(built))
     out = _ok(tools.characterize_classes(built))
     assert "verdict" in out["separability"]
@@ -286,7 +286,7 @@ def test_characterize_classes_returns_a_digest(built):
 # ── the whole point: an invented feature measurably helps ────────────────────
 
 
-def test_invented_feature_flips_the_separability_verdict(built):
+def test_invented_feature_flips_the_separability_verdict(built, quick_separability):
     """The whole thesis, end to end.
 
     The fixture's classes share every marginal statistic by construction, so a
@@ -449,7 +449,7 @@ def test_the_advice_fits_the_evidence(auc, says):
     assert pair["best_feature_auc"] == auc and says in pair["interpretation"]
 
 
-def test_score_features_says_which_analysis_failed(built, monkeypatch):
+def test_score_features_says_which_analysis_failed(built, monkeypatch, quick_separability):
     _ok(tools.materialize(built))
     _ok(tools.materialize(built, table_name="other"))
     real = Run.run
