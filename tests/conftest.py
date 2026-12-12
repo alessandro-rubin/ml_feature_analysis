@@ -15,6 +15,12 @@ import pytest
 from tessa.ai.demo_data import generate
 
 
+@pytest.fixture(autouse=True)
+def _tests_may_write_to_tmp(monkeypatch, tmp_path_factory):
+    """Agent tools only write below the working directory unless the user says otherwise."""
+    monkeypatch.setenv("TESSA_OUTPUT_ROOT", str(tmp_path_factory.getbasetemp()))
+
+
 @pytest.fixture(scope="session")
 def _synthetic(tmp_path_factory) -> tuple[Path, Path]:
     return generate(tmp_path_factory.mktemp("synthetic_data"))

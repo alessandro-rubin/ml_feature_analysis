@@ -357,9 +357,61 @@ def test_save_run_before_any_analysis_is_an_error(built):
 def test_write_report_produces_html(built, tmp_path):
     _ok(tools.materialize(built))
     _ok(tools.run_analysis(built, "importance"))
-    out = _ok(tools.write_report(built, path=str(tmp_path / "r.html")))
-    assert (tmp_path / "r.html").read_text().lstrip().lower().startswith("<!doctype html")
+    out = _ok(tools.write_report(built, path="r.html"))
+    report = tmp_path / "out" / "r.html"
+    assert report.read_text().lstrip().lower().startswith("<!doctype html")
     assert out["path"].endswith("r.html")
+
+
+# ── a model must not reach the user's other files ────────────────────────────
+
+
+def test_a_report_cannot_overwrite_another_file(built, tmp_path):
+    _ok(tools.materialize(built))
+    _ok(tools.run_analysis(built, "distributions"))
+    notes = tmp_path / "notes.html"
+    notes.write_text("mine")
+    for path in (str(notes), "../notes.html", ".", "run.py"):
+        assert tools.write_report(built, path=path)["error"]["type"] == "InvalidArgument"
+    assert notes.read_text() == "mine"
+
+
+@pytest.mark.parametrize("name", ["../../escaped", "a/b", "..", "."])
+def test_a_run_cannot_be_saved_elsewhere(built, name):
+    _ok(tools.materialize(built))
+    _ok(tools.run_analysis(built, "distributions"))
+    assert tools.save_run(built, name=name)["error"]["type"] == "InvalidArgument"
+
+
+def test_only_the_user_can_allow_writing_outside_the_working_directory(
+    synthetic_root, tmp_path, monkeypatch
+):
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.delenv("TESSA_OUTPUT_ROOT")
+    for output_dir in (str(elsewhere), "../elsewhere"):
+        err = tools.create_session(str(synthetic_root), output_dir=output_dir)["error"]
+        assert err["type"] == "InvalidArgument" and "TESSA_OUTPUT_ROOT" in err["hint"]
+    drop_session(_ok(tools.create_session(str(synthetic_root)))["session_id"])
+
+    monkeypatch.setenv("TESSA_OUTPUT_ROOT", str(tmp_path))
+    drop_session(
+        _ok(tools.create_session(str(synthetic_root), output_dir=str(elsewhere)))["session_id"]
+    )
+
+
+def test_written_paths_stay_relative(synthetic_root, synthetic_labels, tmp_path, monkeypatch):
+    """An absolute path would put the user's home folder into the conversation."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("TESSA_OUTPUT_ROOT")
+    sid = _ok(tools.create_session(str(synthetic_root), str(synthetic_labels)))["session_id"]
+    _ok(tools.build_events(sid))
+    _ok(tools.materialize(sid))
+    _ok(tools.run_analysis(sid, "distributions"))
+    for out in (tools.write_report(sid), tools.save_run(sid, name="one")):
+        assert tmp_path.name not in _ok(out)["path"]
+    drop_session(sid)
 
 
 # ── dispatch ─────────────────────────────────────────────────────────────────

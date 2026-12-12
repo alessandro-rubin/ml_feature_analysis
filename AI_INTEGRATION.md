@@ -424,8 +424,12 @@ What it does **not** defend against is expressions that are merely ruinous:
 Cost is bounded by previewing on one event and by the column budget, not by the
 compiler.
 
-Finally: the process runs with your filesystem privileges and the tools accept
-model-supplied paths. Do not expose `tessa-mcp` over an untrusted transport.
+**Writing is confined.** Reports and saved runs go below the working directory, or
+below `TESSA_OUTPUT_ROOT` if you set it. The model cannot name a place outside.
+
+Reading is not: the process runs with your filesystem privileges, and the tools
+accept model-supplied paths to data and label files. Do not expose `tessa-mcp` over
+an untrusted transport.
 
 ### The column budget
 

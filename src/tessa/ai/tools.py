@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import functools
 import inspect
+import os
 import typing
 from pathlib import Path
 from typing import Any, Callable
@@ -152,6 +153,37 @@ def _session(session_id: str) -> AgentSession:
     return get_session(session_id)
 
 
+def _inside(root: str | Path, target: str | Path, what: str) -> Path:
+    """``target`` below ``root``, refusing anything that leads out of it.
+
+    The arguments come from a model, which may be confused or steered by text it read
+    in the data, so it must not reach the user's other files.
+    """
+    base = Path(root).resolve()
+    resolved = (base / target).resolve()
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ToolError(
+            "InvalidArgument",
+            f"{what} {str(target)!r} is outside {str(base)!r}.",
+            "Use a relative name without '..'.",
+        )
+    return Path(root) / target  # not resolved: payloads and traces stay free of home paths
+
+
+def _output_dir(output_dir: str) -> Path:
+    """Where a session may write: under the working directory, or TESSA_OUTPUT_ROOT."""
+    root = os.environ.get("TESSA_OUTPUT_ROOT") or "."
+    try:
+        return _inside(root, output_dir, "output_dir")
+    except ToolError as exc:
+        raise ToolError(
+            exc.kind,
+            exc.message,
+            "Leave output_dir out, or name a folder below that one. Only the user can "
+            "allow another place, with the TESSA_OUTPUT_ROOT environment variable.",
+        )
+
+
 def _need_labels(s: AgentSession) -> pl.DataFrame:
     if s.labels is None:
         raise ToolError("OrderError", "No labels loaded.", "Call create_session with labels_path.")
@@ -227,7 +259,7 @@ def create_session(
         class_col: Column holding the class label.
         asset_col: Column holding the asset id.
         timestamp_col: Timestamp column in the raw parquet files.
-        output_dir: Directory for saved runs, reports and figures.
+        output_dir: Folder for saved runs and reports, below the working directory.
         filename_pattern: Override the raw-file naming regex if it is non-standard.
         random_state: Seed threaded through every estimator.
         holdout_assets: Assets hidden from the whole exploration, so
@@ -241,7 +273,7 @@ def create_session(
         raise ToolError("NotFound", f"data_root {str(root)!r} does not exist.")
     s = _new_session(
         root,
-        output_dir=output_dir,
+        output_dir=_output_dir(output_dir),
         class_col=class_col,
         asset_col=asset_col,
         timestamp_col=timestamp_col,
@@ -1234,7 +1266,7 @@ def save_run(session_id: str, name: str | None = None, table: str | None = None)
 
     Args:
         session_id: From create_session.
-        name: Run directory name. Defaults to a timestamp.
+        name: Run folder name, without path separators. Defaults to a timestamp.
         table: Which table's results to save. Defaults to the active one.
 
     Returns:
@@ -1249,7 +1281,10 @@ def save_run(session_id: str, name: str | None = None, table: str | None = None)
             "No analyses have been run on this table.",
             "Call run_analysis or characterize_classes first.",
         )
-    store = ResultStore(Path(s.cfg.output_dir) / "runs")
+    runs = Path(s.cfg.output_dir) / "runs"
+    if name is not None and _inside(runs, name, "name").resolve().parent != runs.resolve():
+        raise ToolError("InvalidArgument", f"name {name!r} contains a path separator.")
+    store = ResultStore(runs)
     path = store.save_run(
         run.ctx.results,
         s.cfg,
@@ -1277,7 +1312,7 @@ def write_report(session_id: str, path: str | None = None, table: str | None = N
 
     Args:
         session_id: From create_session.
-        path: Destination file. Defaults to <output_dir>/report.html.
+        path: File name ending in .html, inside output_dir. Defaults to report.html.
         table: Which table's results to report. Defaults to the active one.
 
     Returns:
@@ -1292,7 +1327,9 @@ def write_report(session_id: str, path: str | None = None, table: str | None = N
             "No analyses have been run on this table.",
             "Call run_analysis or characterize_classes first.",
         )
-    out = Path(path) if path else Path(s.cfg.output_dir) / "report.html"
+    out = _inside(s.cfg.output_dir, path or "report.html", "path")
+    if out.suffix.lower() != ".html":
+        raise ToolError("InvalidArgument", f"path {path!r} does not end in .html.")
     out.parent.mkdir(parents=True, exist_ok=True)
     written = run.report(out)
     return {"session_id": session_id, "path": str(written)}

@@ -173,6 +173,10 @@
   to put slower sources onto the fast grid.
 
 ### Changed
+- **The agent's tools only write below the working directory.** `write_report` and
+  `save_run` took any path, so a model could overwrite an unrelated file. An
+  `output_dir` elsewhere now needs the `TESSA_OUTPUT_ROOT` environment variable,
+  and a report's name must end in `.html`.
 - The agent's prompt asks for several tool calls per turn, and says that they run
   in order. It used to ask for one at a time, against what the loop is built for.
   How far a model follows this varies: `gpt-oss-120b` still sends one.
