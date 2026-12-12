@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 import numpy as np
 import polars as pl
-from scipy.stats import rankdata
+from scipy.stats import norm, rankdata, t
 
 from tessa.config import Config
 from tessa.features.aggregates import AggregatorRegistry, AggSpec
@@ -58,12 +58,21 @@ def _apart(a: np.ndarray, b: np.ndarray) -> float:
     return 0.5 if value is None else max(value, 1 - value)
 
 
-def _best_pair(by_class: dict[str, np.ndarray]) -> tuple[float, str | None]:
+def _best_pair(by_class: dict[str, np.ndarray]) -> tuple[float, tuple[str, str] | None]:
     """The two classes a value separates best, and how well."""
-    pairs = [
-        (_apart(by_class[a], by_class[b]), f"{a} vs {b}") for a, b in combinations(by_class, 2)
-    ]
+    pairs = [(_apart(by_class[a], by_class[b]), (a, b)) for a, b in combinations(by_class, 2)]
     return max(pairs, key=lambda p: p[0]) if pairs else (0.5, None)
+
+
+def _beyond_chance(value: float, n_a: int, n_b: int, tries: int) -> bool:
+    """Whether an AUC is more than the best of ``tries`` gives when nothing differs.
+
+    Without this, a reader takes the largest of many small differences for a finding.
+    """
+    if min(n_a, n_b) < 2:
+        return False
+    spread = np.sqrt((n_a + n_b + 1) / (12 * n_a * n_b))
+    return bool(value >= 0.5 + norm.isf(0.05 / (2 * max(tries, 1))) * spread)
 
 
 # ── channel by channel ───────────────────────────────────────────────────────
@@ -106,6 +115,7 @@ def profile(
     )
     classes = table[cfg.class_col].cast(pl.String).to_numpy()
     names = sorted(set(classes))
+    tries = len(channels) * len(_COMPARED) * len(list(combinations(names, 2)))
 
     rows = []
     for channel in channels:
@@ -132,9 +142,14 @@ def profile(
             },
             "best_auc": apart[best][0],
             "best_statistic": best,
+            "differs": False,
         }
-        if len(names) > 2:
-            row["best_pair"] = apart[best][1]
+        if pair := apart[best][1]:
+            row["differs"] = _beyond_chance(
+                apart[best][0], *(np.sum(classes == c) for c in pair), tries
+            )
+            if len(names) > 2:
+                row["best_pair"] = " vs ".join(pair)
         rows.append(row)
     return sorted(rows, key=lambda r: -r["best_auc"])
 
@@ -292,6 +307,33 @@ def _lagged_correlation(a: np.ndarray, b: np.ndarray, max_lag: int) -> np.ndarra
     return np.array(backward + forward)
 
 
+# A shared correlation below this says nothing useful about two channels.
+WEAKEST_RELATION = 0.1
+
+
+def _common_peak(curves: list[np.ndarray], max_lag: int) -> dict[str, float] | None:
+    """The correlation that the events of a class share, or ``None`` if they share none.
+
+    Any two smooth signals correlate within a single event at some lag, by chance and
+    each time at another one. Averaged over events only a real relation is left, and how
+    much the events scatter around the average tells the two apart.
+    """
+    if len(curves) < 3:
+        return None
+    values = np.array(curves)
+    average = values.mean(axis=0)
+    error = np.maximum(values.std(axis=0, ddof=1), 1e-9) / np.sqrt(len(values))
+    limit = t.isf(0.001 / (2 * len(average)), len(values) - 1)  # every lag is a try
+    peak = int(np.abs(average).argmax())
+    if (np.abs(average) / error).max() < limit or abs(average[peak]) < WEAKEST_RELATION:
+        return None
+    return {
+        "correlation": float(average[max_lag]),
+        "peak_correlation": float(average[peak]),
+        "peak_lag": peak - max_lag,
+    }
+
+
 def relations(
     events: dict[str, pl.LazyFrame],
     chosen: dict[str, list[str]],
@@ -299,12 +341,14 @@ def relations(
     channels: list[str],
     features: FeatureRegistry,
     max_lag: int,
-) -> list[dict[str, Any]]:
-    """How each two channels move together, per class; the most telling pairs first."""
-    measures = ("correlation", "peak_correlation", "peak_lag")
-    found: dict[tuple[str, str], dict[str, dict[str, list[float]]]] = {
-        pair: {name: {m: [] for m in measures} for name in chosen}
-        for pair in combinations(channels, 2)
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """How each two channels move together, per class; pairs that differ first.
+
+    Returns the pairs that are related in at least one class, and the names of the rest.
+    """
+    pairs = list(combinations(channels, 2))
+    curves: dict[tuple[str, str], dict[str, list[np.ndarray]]] = {
+        pair: {name: [] for name in chosen} for pair in pairs
     }
     for name, ids in chosen.items():
         for event in ids:
@@ -312,39 +356,44 @@ def relations(
             filled = _samples(events[event], cfg, channels, features).select(
                 pl.col(channels).fill_nan(None).forward_fill()
             )
-            for (a, b), by_class in found.items():
+            for a, b in pairs:
                 pair = filled.select(a, b).drop_nulls()
                 if len(pair) <= 3 * max_lag:
                     continue
                 curve = _lagged_correlation(pair[a].to_numpy(), pair[b].to_numpy(), max_lag)
-                if not np.isfinite(curve).all():
-                    continue
-                peak = int(np.abs(curve).argmax())
-                for measure, value in zip(
-                    measures, (curve[max_lag], curve[peak], peak - max_lag), strict=True
-                ):
-                    by_class[name][measure].append(float(value))
+                if np.isfinite(curve).all():
+                    curves[a, b][name].append(curve)
 
-    rows = []
-    for (a, b), by_class in found.items():
-        apart = {
-            m: _best_pair({name: np.array(values[m]) for name, values in by_class.items()})[0]
-            for m in measures
+    rows, unrelated = [], []
+    for a, b in pairs:
+        by_class = curves[a, b]
+        shared = {name: _common_peak(found, max_lag) for name, found in by_class.items()}
+        if not any(shared.values()):
+            unrelated.append(f"{a} ~ {b}")
+            continue
+        measured = {
+            "correlation": {n: np.array([c[max_lag] for c in v]) for n, v in by_class.items()},
+            "peak_lag": {
+                n: np.array([float(np.abs(c).argmax() - max_lag) for c in v])
+                for n, v in by_class.items()
+            },
         }
-        best = max(apart, key=apart.__getitem__)
+        apart = {measure: _best_pair(values) for measure, values in measured.items()}
+        best = max(apart, key=lambda m: apart[m][0])
+        value, classes = apart[best]
+        tries = len(pairs) * len(measured) * len(list(combinations(by_class, 2)))
         rows.append(
             {
                 "channel_a": a,
                 "channel_b": b,
-                "by_class": {
-                    name: {m: _nan(np.median, np.array(values[m])) for m in measures}
-                    for name, values in by_class.items()
-                },
-                "best_auc": apart[best],
+                "by_class": {n: found or "not related" for n, found in shared.items()},
+                "best_auc": value,
                 "best_measure": best,
+                "differs": classes is not None
+                and _beyond_chance(value, *(len(by_class[c]) for c in classes), tries),
             }
         )
-    return sorted(rows, key=lambda r: -r["best_auc"])
+    return sorted(rows, key=lambda r: (not r["differs"], -r["best_auc"])), unrelated
 
 
 # ── trying combinations ──────────────────────────────────────────────────────
