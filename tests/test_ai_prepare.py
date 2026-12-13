@@ -10,7 +10,9 @@ import polars as pl
 import pytest
 
 from tessa.ai.prepare import prepare
+from tessa.ai.prompts import system_prompt
 from tessa.ai.session import drop_session, get_session, list_sessions
+from tessa.ai.tools import TOOLS_BY_NAME
 
 
 pytestmark = pytest.mark.usefixtures("quick_separability")
@@ -43,9 +45,13 @@ def test_a_failed_step_is_handed_to_the_model(synthetic_root, tmp_path):
     assert "did not finish" in missing and "does not exist" in missing
     assert "session_id is" not in missing
 
-    unlabelled = prepare(str(synthetic_root), None)
-    assert "Carry on from the step that failed" in unlabelled
-    assert _session(unlabelled).active_table is None
+
+def test_without_labels_it_cuts_windows_and_looks_for_deviations(synthetic_root):
+    text = prepare(str(synthetic_root), None)
+    session = _session(text)
+    assert session.windows == "1h" and session.active_table == "baseline"
+    assert "deviations" in session.runs["baseline"].ctx.results
+    assert "Continue with step 3" in text and "characterize_classes" not in text
 
 
 def test_a_wide_store_falls_back_to_the_raw_channels(tmp_path):
@@ -69,3 +75,12 @@ def test_a_wide_store_falls_back_to_the_raw_channels(tmp_path):
     assert "BudgetError" in text and "Continue with step 7" in text
     columns = _session(text).tables["baseline"].columns
     assert "s0__mean" in columns and not any("diff1" in c for c in columns)
+
+
+def test_the_prompt_fits_the_question():
+    labelled, unlabelled = system_prompt(), system_prompt(labelled=False)
+    assert "WEAKEST CLASS PAIR" in labelled and "WEAKEST CLASS PAIR" not in unlabelled
+    assert "not that it was faulty" in unlabelled and "create_residuals" in unlabelled
+    assert "{chain}" not in labelled and '{"error": {...}}' in labelled
+    for name in re.findall(r"^\d+\. (\w+)\(", unlabelled, flags=re.M):
+        assert name in TOOLS_BY_NAME

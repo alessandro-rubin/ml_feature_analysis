@@ -368,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
             opening = opening_message(args.goal, args.data_root, args.labels)
         result = run_loop(
             backend,
-            system_prompt(),
+            system_prompt(labelled=bool(args.labels)),
             opening,
             max_turns=args.max_turns,
             context_tokens=context,

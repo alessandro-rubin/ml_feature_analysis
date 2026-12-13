@@ -6,6 +6,7 @@ This is the offline proof that an AI-authored feature reaches the analyses.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -13,7 +14,7 @@ import polars as pl
 import pytest
 
 from tessa.ai import tools
-from tessa.ai.catalog import OVER_TIME
+from tessa.ai.catalog import analyses_by_rows
 from tessa.ai.demo_data import generate
 from tessa.ai.session import drop_session
 from tessa.run import Run
@@ -610,10 +611,75 @@ def unlabelled(synthetic_root, synthetic_labels, tmp_path):
 
 def test_without_labels_the_session_says_what_to_pass(synthetic_root):
     out = _ok(tools.create_session(data_root=str(synthetic_root)))
-    assert "class column left empty" in out["note"] and "build_events" not in out["next"]
-    error = tools.build_events(out["session_id"])["error"]
-    assert "class column left empty" in error["hint"]
+    assert "every='1d'" in out["note"] and "every" in out["next"]
+    assert "every='1d'" in tools.build_events(out["session_id"])["error"]["hint"]
     drop_session(out["session_id"])
+
+
+def test_recordings_are_cut_into_windows_without_labels(synthetic_root):
+    session_id = _ok(tools.create_session(data_root=str(synthetic_root)))["session_id"]
+    described = _ok(tools.describe_data(session_id))
+    assert described["recorded"]["step"] == "0:01:00"
+    every = described["suggested_window"]
+    built = _ok(tools.build_events(session_id, every=every))
+    assert built["events_per_asset"] == {"A1": 16, "A2": 16, "A3": 16} and every == "1h"
+    assert "create_residuals" in built["next"]
+    _ok(tools.materialize(session_id, aggregators=["mean"]))
+    _ok(tools.run_analysis(session_id, "deviations"))  # windows follow each other already
+    assert "frame" in _ok(tools.get_result(session_id, "deviations", frame="findings"))
+    assert _ok(tools.build_events(session_id, every="2h"))["n_events"] == 24
+    drop_session(session_id)
+
+
+def test_labelled_events_are_not_cut_into_windows(sid):
+    assert "kind='tumbling'" in tools.build_events(sid, every="1h")["error"]["hint"]
+
+
+def test_residuals_become_features_with_a_record(built, tmp_path):
+    out = _ok(
+        tools.create_residuals(
+            built,
+            ["vibration", "pressure"],
+            ["temperature"],
+            "a test",
+            only_when='pl.col("temperature") > 19',
+            memory=[5],
+        )
+    )
+    assert [r["feature"] for r in out["registered"]] == [
+        "vibration__residual",
+        "pressure__residual",
+    ]
+    assert all(r["explained"] < 0.1 for r in out["registered"])  # they are unrelated
+    _ok(tools.materialize(built, feature_names=["vibration__residual"]))
+    entry = _ok(tools.feature_ledger(built))["entries"][0]
+    assert entry["kind"] == "residual" and "only when" in entry["expression"]
+    assert "coefficients" not in entry["preview"]  # they are in the saved run
+    _ok(tools.run_analysis(built, "anomaly"))
+    path = _ok(tools.save_run(built, name="r"))["path"]
+    manifest = json.loads((Path(path) / "manifest.json").read_text())
+    assert "A1" in manifest["feature_ledger"][0]["preview"]["coefficients"]
+
+
+@pytest.mark.parametrize(
+    "arguments, complaint",
+    [
+        ({"channels": ["vibration"], "drivers": ["vibration"]}, "explain themselves"),
+        ({"channels": ["vibration"], "drivers": ["nope"]}, "Unknown"),
+        ({"channels": ["vibration"], "drivers": ["pressure"], "memory": [1]}, "memory"),
+        (
+            {
+                "channels": ["vibration"],
+                "drivers": ["pressure"],
+                "only_when": 'pl.col("pressure") > 1e9',
+            },
+            "could be fitted",
+        ),
+    ],
+)
+def test_residuals_refuse_mistakes(built, arguments, complaint):
+    error = tools.create_residuals(built, rationale="a test", **arguments)["error"]
+    assert complaint in error["message"]
 
 
 def test_windows_without_classes_can_be_explored(unlabelled):
@@ -660,14 +726,18 @@ def test_unlabelled_events_next_to_labelled_ones_are_no_class(
     drop_session(session_id)
 
 
-@pytest.mark.parametrize("name", sorted(OVER_TIME))
-def test_analyses_over_time_want_windows(built, name):
+@pytest.mark.parametrize("name", analyses_by_rows("over_time"))
+def test_analyses_over_time_want_windows(synthetic_root, synthetic_labels, tmp_path, name):
     """On one row per event they found nothing, which read as: nothing changed."""
-    _ok(tools.materialize(built))
-    error = tools.run_analysis(built, name)["error"]
+    scattered = pl.int_range(pl.len()).over("asset_id").is_in([0, 1, 4, 7])
+    labels = pl.read_parquet(synthetic_labels).filter(scattered)
+    session_id = _open(synthetic_root, labels, tmp_path)
+    _ok(tools.materialize(session_id))
+    error = tools.run_analysis(session_id, name)["error"]
     assert "one row per event" in error["message"] and "tumbling" in error["hint"]
-    _ok(tools.materialize(built, kind="tumbling", every="10m", table_name="windows"))
-    _ok(tools.run_analysis(built, name))
+    _ok(tools.materialize(session_id, kind="tumbling", every="10m", table_name="windows"))
+    _ok(tools.run_analysis(session_id, name))
+    drop_session(session_id)
 
 
 # ── what the payloads count and which names are free ─────────────────────────

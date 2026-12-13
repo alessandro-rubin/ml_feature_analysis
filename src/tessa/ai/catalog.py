@@ -27,8 +27,7 @@ __all__ = [
     "analysis_catalogue",
     "compact_catalogue",
     "label_free_analyses",
-    "COUNTS_ROWS",
-    "OVER_TIME",
+    "analyses_by_rows",
     "coerce_params",
     "validate_params",
     "UnknownAnalysis",
@@ -36,7 +35,7 @@ __all__ = [
 
 # Protocol fields — real dataclass fields on some analyses, but mutating them
 # breaks the DAG runner, so they are never exposed as parameters.
-_PROTOCOL_FIELDS = frozenset({"name", "requires", "needs_labels"})
+_PROTOCOL_FIELDS = frozenset({"name", "requires", "needs_labels", "needs_rows"})
 
 
 class UnknownAnalysis(KeyError):
@@ -70,13 +69,16 @@ _DESCRIPTIONS: dict[str, str] = {
     "pu_learning": "Positive-unlabelled learning: bagged scoring of unlabelled rows given one "
     "known positive class. Requires positive_label.",
     "changepoint": "When did an asset start to behave differently? Two-sided CUSUM per "
-    "(asset, channel). Needs a table of windows over time (kind='tumbling'). Reliable only where "
-    "one window hardly depends on the one before: a smooth channel gives false alarms.",
+    "(asset, channel). Needs windows over time. Smooth channels give false alarms: prefer "
+    "deviations.",
+    "deviations": "Which asset changed, when and in what? Each window against the asset's usual "
+    "value and the other assets at that time; reports what is beyond chance. Needs windows over "
+    "time: build_events(every=...) or kind='tumbling'.",
     "correlation_structure": "Cluster features by |Spearman|, flag near-duplicate channels and "
     "suggest a non-redundant keep set.",
     "lagged_relations": "Which of two channels moves first? Strongest correlation over a range "
     "of lags, within events; every pair, or one reference channel. Association, not causation. "
-    "Needs a table of windows over time (kind='tumbling').",
+    "Needs windows over time.",
     "mi_network": "Nonlinear dependence graph between features via mutual information.",
 }
 
@@ -97,6 +99,7 @@ _RESULT_KEYS: dict[str, list[str]] = {
     "label_spreading": ["table"],
     "pu_learning": ["table", "ranked_unlabeled"],
     "changepoint": ["table", "per_channel"],
+    "deviations": ["findings", "stretches", "windows"],
     "correlation_structure": ["correlation", "clusters", "duplicates"],
     "lagged_relations": ["table"],
     "mi_network": ["matrix", "edges"],
@@ -109,12 +112,12 @@ _CAVEATS: dict[str, str] = {
     "pu_learning": "positive_label is required.",
     "changepoint": "Materialize with kind='tumbling' first. A series of fewer than 10 windows is "
     "not examined: see n_series_too_short before concluding that nothing changed.",
+    "deviations": "Give it few, meaningful features, such as the mean of each residual: every "
+    "further feature raises the threshold. A finding is a change, not necessarily a fault. With "
+    "fewer than 3 assets there is nothing to compare with, and season shows up as a finding.",
     "lagged_relations": "Materialize with kind='tumbling' first. Lags count windows, and only "
     "those under a third of an event can be found.",
 }
-
-# These follow channels over time: a table with one row per event has no time axis.
-OVER_TIME = frozenset({"changepoint", "lagged_relations"})
 
 
 @dataclass(frozen=True)
@@ -154,8 +157,9 @@ def analysis_names() -> list[str]:
     return sorted(_ANALYSES)
 
 
-# Their p-values or intervals count rows, so several windows per event inflate them.
-COUNTS_ROWS = frozenset({"cluster_validation", "distributions", "importance_stability", "pairwise"})
+def analyses_by_rows(needs: str) -> list[str]:
+    """The analyses with this ``needs_rows``: "independent", "over_time" or "any"."""
+    return [n for n in analysis_names() if getattr(_ANALYSES[n], "needs_rows", "any") == needs]
 
 
 def label_free_analyses() -> list[str]:

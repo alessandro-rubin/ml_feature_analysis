@@ -54,7 +54,7 @@ class FeatureLedgerEntry:
     """
 
     name: str
-    kind: Literal["feature", "aggregator", "builtin"]
+    kind: Literal["feature", "residual", "aggregator", "builtin"]
     expression: str
     rationale: str
     deps: tuple[str, ...] = ()
@@ -77,6 +77,8 @@ class AgentSession:
     session_id: str
     cfg: Config
     labels: pl.DataFrame | None = None
+    # Length of the windows the recordings were cut into, when nobody labelled them.
+    windows: str | None = None
     events: dict[str, pl.LazyFrame] | None = None
     event_columns: list[str] | None = None
     features: FeatureRegistry = field(default_factory=FeatureRegistry)

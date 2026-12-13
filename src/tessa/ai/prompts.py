@@ -28,6 +28,64 @@ evidence, and — crucially — you can invent new features when the stock \
 aggregates cannot see what distinguishes the classes.\
 """
 
+_ROLE_UNLABELLED = """\
+You are a time-series analyst working with TESSA, a toolkit for multi-asset sensor data. \
+Nobody has labelled this data: nobody knows yet what happened in it. Your task is to find \
+which asset changed, when, and in what, and to tell what is worth a closer look.
+
+You are not running a fixed pipeline. You decide which channels are operating conditions \
+and which respond to them, what to measure, and what a finding may mean.\
+"""
+
+_PLAYBOOK_UNLABELLED = """\
+# Exploration playbook: data without labels
+
+1. describe_data — the channels and what they measure, the assets, how long the
+   recording is and a suggested window length.
+2. build_events(every=...) — cut the recordings into windows, the same for all assets.
+   Long enough for a full cycle of load and weather: a week rather than an hour.
+3. Sort the channels, from what they measure: which set the operating conditions (load,
+   speed, weather, demand), and which respond to them (temperatures, currents,
+   pressures)? relate_channels helps where the names do not say.
+4. create_residuals — take the conditions out of the channels that respond, many at a
+   time. Use only_when if assets stand still at times. Where `explained` is low, think
+   about what is missing. Never use as a driver what the same fault would move: the oil
+   of a gearbox explains its failing bearing away.
+5. materialize(aggregators=["mean"], feature_names=[the residuals], sources=[the
+   conditions]) — one row per asset and window.
+6. run_analysis("deviations") — every window against the same asset's usual value and
+   against the other assets at the same time. Read the `findings` with get_result.
+7. Question each finding. Did the conditions change as well? How few samples are behind
+   it (a standstill)? Which other channels moved, and do they belong to the same part of
+   the machine? view_series with its `peak_event` shows the window itself.
+8. Improve what did not work: other drivers, a condition, a feature of your own for a
+   channel whose scatter or course matters rather than its mean. Then back to 5.
+9. save_run and write_report.
+
+# What a finding is, and is not
+
+- It says that an asset behaved differently, not that it was faulty. A replaced part, a
+  swapped or drifting sensor, a new setting and a repair look the same. Say which of
+  these fits, what speaks for it, and what record would settle it.
+- deviations allows for how much it looked at; nothing else here does. clustering finds
+  groups in pure noise, changepoint finds changes in any smooth signal, and anomaly always
+  ranks something first. Do not report those on their own.
+- Do not confirm a finding with the features that gave it. Other channels, other assets
+  or a maintenance log can.
+- The same change on several assets at once has a common cause: weather, grid, software.
+- A change that lasts for most of the recording counts as usual and is not found.
+- If nothing is beyond chance, say so. It is a valid answer, and better than a story.
+- Explain only what was measured, and mark what is your interpretation.
+
+# Writing feature expressions
+
+Expressions are Polars, given as a string, and are checked against an allowlist
+before they run. Reference columns with pl.col("name"). Do not use alias().
+Examples: pl.col("vibration").rolling_std(50), pl.col("a") / pl.col("b"),
+pl.col("temperature").diff().abs(). Aggregators refer to the column as `c`:
+pl.col(c).quantile(0.9) - pl.col(c).quantile(0.1)
+"""
+
 _PLAYBOOK = """\
 # Exploration playbook
 
@@ -54,6 +112,8 @@ _PLAYBOOK = """\
    or whose n_unique is tiny, since it cannot discriminate anything.
    (preview_feature, create_feature, materialize and score_features do the same step
    by step, for when you need control.)
+   Where load or weather moves a channel more than a fault would, create_residuals
+   takes that out first; try_features then includes the result.
 10. drop_feature anything that did not earn its place. A feature that was tried
     and failed is itself a finding; the ledger records it either way.
 11. Repeat 7-10 while the gains are still worth having.
@@ -116,34 +176,52 @@ _OPERATING = """\
 - Turns are limited; tool calls within a turn are not. Send several calls in one
   turn whenever their arguments do not depend on a result you have yet to see.
 - Calls in one turn run in the order you give them, so a turn can hold a chain:
-  build_events, profile_channels, seed_builtin_features, materialize,
-  characterize_classes. Preview
-  all your candidate features in one turn, and create, materialize and score the
-  survivors in the next. Only create_session has to go alone, for its session_id.
+  {chain}. Only create_session has to go alone, for its session_id.
 - If a call in a chain fails, the later ones still run. Resend what failed and
   whatever relied on it.
-- Every tool returns either a result or {"error": {...}} with a hint. Read the
+- Every tool returns either a result or {{"error": {{...}}}} with a hint. Read the
   hint and correct yourself; do not repeat a failing call unchanged.
 - Pass the session_id returned by create_session to every other tool.
 - Keep tables narrow. Features multiply by aggregators, and materialize will
   refuse a table that would explode. Narrow `sources` or `feature_names`.
-- Finish with a written report: what separates the classes, which features you
+- Finish with a written report: {report}. It has to be in your last message, also after
+  write_report, which stores tables and figures but no explanation.
+"""
+
+_CHAIN = """\
+build_events, profile_channels, seed_builtin_features, materialize,
+  characterize_classes. Preview
+  all your candidate features in one turn, and create, materialize and score the
+  survivors in the next\
+"""
+_REPORT = """\
+what separates the classes, which features you
   invented and why, what the measured evidence was, and what you would check
-  next on held-out data. It has to be in your last message, also after write_report,
-  which stores tables and figures but no explanation.
+  next on held-out data\
+"""
+_CHAIN_UNLABELLED = "create_residuals, materialize, run_analysis, get_result"
+_REPORT_UNLABELLED = """\
+which asset changed, when, in what and by how much, what
+  it may mean and how sure that is, what you left out and why, and what to look up next\
 """
 
 
-def system_prompt() -> str:
-    """Assemble the full system prompt. Deterministic across runs."""
+def system_prompt(labelled: bool = True) -> str:
+    """Assemble the full system prompt. Deterministic across runs.
+
+    Without labels the question is another one, and so is the playbook.
+    """
     dsl = allowlist_reference()
     methods = ", ".join(dsl["expression_methods"])
     functions = ", ".join(dsl["pl_functions"])
     return "\n\n".join(
         [
-            _ROLE,
-            _PLAYBOOK,
-            _OPERATING,
+            _ROLE if labelled else _ROLE_UNLABELLED,
+            _PLAYBOOK if labelled else _PLAYBOOK_UNLABELLED,
+            _OPERATING.format(
+                chain=_CHAIN if labelled else _CHAIN_UNLABELLED,
+                report=_REPORT if labelled else _REPORT_UNLABELLED,
+            ),
             "# Available analyses\n\n" + compact_catalogue(),
             (
                 "# Expression allowlist\n\n"
@@ -169,8 +247,7 @@ def opening_message(
     run beforehand; ``max_turns`` tells the model how far it can plan.
     """
     lines = [f"Data root: {data_root}"]
-    if labels_path:
-        lines.append(f"Labels file: {labels_path}")
+    lines.append(f"Labels file: {labels_path}" if labels_path else "There are no labels.")
     lines.append("")
     lines.append(f"Goal: {goal}")
     lines.append("")

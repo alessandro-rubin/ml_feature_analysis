@@ -39,7 +39,10 @@ def test_required_is_exactly_the_defaultless_parameters(fn):
 def test_every_parameter_is_documented(fn):
     props = tool_schema(fn)["parameters"]["properties"]
     for name, schema in props.items():
-        assert schema.get("description"), f"{fn.__name__}.{name} is undocumented"
+        if name == "session_id":  # the same everywhere, and said once in the prompt
+            assert "From create_session" in fn.__doc__
+        else:
+            assert schema.get("description"), f"{fn.__name__}.{name} is undocumented"
 
 
 def test_annotations_resolve_to_json_types():

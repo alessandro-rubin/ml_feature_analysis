@@ -144,7 +144,9 @@ def tool_schema(fn: Callable[..., Any]) -> dict[str, Any]:
         if name in ("args", "kwargs"):
             continue
         schema = _json_schema_for(hints.get(name, param.annotation))
-        description = arg_docs.get(name, "")
+        # Nearly every tool takes a session_id, and the system prompt says where it comes
+        # from: repeated each time, that alone took 150 tokens of a small window.
+        description = "" if name == "session_id" else arg_docs.get(name, "")
         if param.default is not inspect.Parameter.empty and param.default is not None:
             description = (
                 f"{description} Defaults to {param.default!r}.".strip()

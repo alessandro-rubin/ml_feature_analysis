@@ -23,6 +23,7 @@ import functools
 import inspect
 import os
 import typing
+import warnings
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -33,9 +34,8 @@ import polars as pl
 from tessa.ai import explore, render, tracing
 from tessa.ai.background import find_background
 from tessa.ai.catalog import (
-    COUNTS_ROWS,
-    OVER_TIME,
     UnknownAnalysis,
+    analyses_by_rows,
     analysis_entry,
     analysis_names,
     coerce_params,
@@ -47,8 +47,10 @@ from tessa.ai.expressions import compile_aggregator_expression, compile_feature_
 from tessa.ai.session import AgentSession, FeatureLedgerEntry
 from tessa.ai.session import create_session as _new_session
 from tessa.ai.session import get_session
+from tessa.analysis.base import Rows
 from tessa.analysis.separability import holdout_test
 from tessa.dataset.builder import build as build_events_dict
+from tessa.dataset.regular import recording, regular_windows, suggest_window
 from tessa.features.aggregates import AggSpec
 from tessa.features.builtins import (
     make_constant_counter,
@@ -58,6 +60,7 @@ from tessa.features.builtins import (
     make_zscore,
 )
 from tessa.features.registry import FeatureRegistry, FeatureSpec
+from tessa.features.residual import make_residual
 from tessa.features.windows import WindowSpec, materialize as materialize_frames
 from tessa.results.store import ResultStore
 
@@ -212,10 +215,9 @@ def _need_labels(s: AgentSession) -> pl.DataFrame:
     return s.labels
 
 
-# Events, and so every table, are cut out of the recordings by the label table.
 _WINDOWS_HINT = (
-    "Call create_session with labels_path. For data without classes, pass a table of time "
-    "windows: asset, start, end, and a class column left empty."
+    "Without labels, give build_events a window length, such as every='1d', to cut the "
+    "recordings into windows. For labelled events, call create_session with labels_path."
 )
 
 
@@ -233,13 +235,12 @@ def _need_classes(classes: Iterable[Any]) -> None:
 
 def _windows_caution(s: AgentSession, table: str) -> dict[str, str]:
     """What to mind on a table with several rows per event; empty for one row each."""
-    rows = s.tables[table]
-    if rows["event_id"].n_unique() == rows.height:
+    if Rows.of(s.tables[table], s.cfg).independent:
         return {}
     return {
         "caution": "This table has several windows per event. separability allows for that; "
-        f"the p-values and intervals of {', '.join(sorted(COUNTS_ROWS))} do not and are far "
-        "too confident. Use a table with one row per event for those."
+        f"the p-values and intervals of {', '.join(analyses_by_rows('independent'))} do not "
+        "and are far too confident. Use a table with one row per event for those."
     }
 
 
@@ -401,10 +402,10 @@ def create_session(
         s.labels = _load_label_table(path, labels_sheet, s.cfg)
         out.update(_label_summary(s))
     else:
-        out["note"] = f"No labels loaded, so only describe_data will work. {_WINDOWS_HINT}"
+        out["note"] = f"No labels loaded. {_WINDOWS_HINT}"
     if told := _background_summary(s, out.get("class_counts")):
         out["background"] = told
-    out["next"] = "describe_data, then build_events" if labels_path else "describe_data"
+    out["next"] = "describe_data, then build_events" + ("" if labels_path else "(every=...)")
     return out
 
 
@@ -440,8 +441,7 @@ def _label_summary(s: AgentSession) -> dict[str, Any]:
 def describe_data(session_id: str, asset_id: str | None = None) -> dict:
     """Describe the raw data: assets, channel names and dtypes, and class balance.
 
-    Call this before inventing features — expressions reference channels by name,
-    so you need to know what the channels are actually called.
+    Call this before inventing features: expressions reference channels by name.
 
     Args:
         session_id: From create_session.
@@ -480,6 +480,10 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
         ]
         if s.excluded:
             out["excluded_channels"] = s.excluded
+        if recorded := recording(s.cfg, target):
+            out["recorded"] = {k: str(v) for k, v in recorded.items()}
+            if s.labels is None:
+                out["suggested_window"] = suggest_window(recorded)
         # A misspelt name in the context file would otherwise go unnoticed.
         if absent := [n for n in s.background.channels if n not in schema.names()]:
             out["described_but_not_in_this_asset"] = absent
@@ -496,17 +500,32 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
 
 
 @tool
-def build_events(session_id: str, columns: list[str] | None = None) -> dict:
+def build_events(
+    session_id: str, columns: list[str] | None = None, every: str | None = None
+) -> dict:
     """Build the lazy per-event dataset from the labels. Call after create_session.
 
     Args:
         session_id: From create_session.
         columns: Restrict loading to these raw channels (plus the timestamp).
+        every: Without labels: cut the recordings into windows of this length, e.g. "1w".
 
     Returns:
         Event counts overall and per asset.
     """
     s = _session(session_id)
+    note = None
+    if every is not None:
+        if s.labels is not None and not s.windows:
+            raise ToolError(
+                "InvalidArgument",
+                "This session has labelled events; `every` is for data without labels.",
+                "Leave it out. For windows within the events, use materialize(kind='tumbling').",
+            )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            s.labels, s.windows = regular_windows(s.cfg, every), every
+        note = "; ".join(str(w.message) for w in caught) or None
     labels = _need_labels(s)
     if s.holdout_assets:
         ac = s.cfg.asset_col
@@ -527,8 +546,11 @@ def build_events(session_id: str, columns: list[str] | None = None) -> dict:
         "n_events": len(s.events),
         "events_per_asset": per_asset,
         "holdout_excluded": list(s.holdout_assets),
-        "next": "profile_channels, then seed_builtin_features and materialize",
-    }
+        "next": "profile_channels, then create_residuals for the channels that follow load or "
+        "weather"
+        if s.windows
+        else "profile_channels, then seed_builtin_features and materialize",
+    } | ({"note": note} if note else {})
 
 
 # ── 2. the signals themselves ────────────────────────────────────────────────
@@ -815,7 +837,7 @@ def search_features(
         else:
             raise ToolError(
                 "InvalidArgument",
-                f"{name!r} is a stock feature.",
+                f"{name!r} is a stock feature or a residual.",
                 "Pass raw channels, or features you made yourself.",
             )
 
@@ -1208,7 +1230,7 @@ def try_features(
         )
 
     request = _request_for(s, base)
-    mine = [e.name for e in s.ledger if e.kind == "feature" and e.name in s.features]
+    mine = [e.name for e in s.ledger if e.kind in ("feature", "residual") and e.name in s.features]
     request["feature_names"] = list(dict.fromkeys([*request["feature_names"], *mine]))
     if table_name is None:
         n = 1
@@ -1226,6 +1248,97 @@ def try_features(
     out["next"] = (
         f"{table_name!r} is the active table. drop_feature what did not help, then try "
         "better ideas, or report."
+    )
+    return out
+
+
+@tool
+def create_residuals(
+    session_id: str,
+    channels: list[str],
+    drivers: list[str],
+    rationale: str,
+    only_when: str | None = None,
+    memory: list[int] | None = None,
+) -> dict:
+    """Keep of each channel what load, speed or weather do not explain.
+
+    Registers "<channel>__residual": the channel minus its fit on the drivers, per asset.
+
+    Args:
+        session_id: From create_session.
+        channels: Raw channels to explain.
+        drivers: Raw channels that set the operating conditions. Never one that the
+            fault moves as well: it would explain the fault away.
+        rationale: Why these drivers determine these channels.
+        only_when: Condition for normal operation, e.g. 'pl.col("power") > 5', if assets
+            stand still at times. The residual is empty elsewhere.
+        memory: Also use the drivers' mean over these numbers of past samples, as
+            temperatures trail the load. Defaults to [6, 36].
+
+    Returns:
+        Per channel the share `explained`, on events left out of the fit, and the usual
+        size of what remains.
+    """
+    s = _session(session_id)
+    events = _need_events(s)
+    if not rationale or not rationale.strip():
+        raise ToolError("InvalidArgument", "A rationale is required.")
+    raw = s.channels()
+    channels, drivers = _signals(s, channels), _signals(s, drivers)
+    if made := [c for c in [*channels, *drivers] if c not in raw]:
+        raise ToolError("InvalidArgument", f"{made} are features.", "Name raw channels.")
+    if both := sorted(set(channels) & set(drivers)):
+        raise ToolError("InvalidArgument", f"{both} cannot explain themselves.")
+    steps = tuple(sorted({int(m) for m in ([6, 36] if memory is None else memory)}))
+    if len(steps) > 4 or any(m < 2 for m in steps):
+        raise ToolError("InvalidArgument", "Give at most 4 memory lengths, of 2 samples or more.")
+    condition = compile_feature_expression(only_when) if only_when else None
+
+    rows, failed = [], {}
+    for channel in channels:
+        name = f"{channel}__residual"
+        if name in s.features:
+            s.features.unregister(name)
+        try:
+            fit = make_residual(
+                events,
+                s.cfg,
+                channel,
+                drivers,
+                where=condition.factory() if condition else None,
+                memory=steps,
+                registry=s.features,
+            )
+        except ValueError as exc:
+            failed[channel] = str(exc)
+            continue
+        row = {
+            "feature": name,
+            "explained": fit.explained,
+            "typical_error": fit.typical_error,
+        }
+        rows.append(row)
+        when = f", only when {only_when}" if only_when else ""
+        s.ledger = [e for e in s.ledger if e.name != name]
+        s.ledger.append(
+            FeatureLedgerEntry(
+                name=name,
+                kind="residual",
+                expression=f"{channel} minus its fit on {', '.join(drivers)}{when}",
+                rationale=rationale.strip(),
+                deps=(channel, *drivers),
+                preview=_short(row | {"terms": fit.terms, "coefficients": fit.coefficients}),
+            )
+        )
+    if not rows:
+        raise ToolError("InvalidArgument", "No channel could be fitted.", failed=failed)
+    out: dict[str, Any] = {"session_id": session_id, "registered": _short(rows)}
+    if failed:
+        out["failed"] = failed
+    out["next"] = (
+        "Where `explained` is low, other drivers or a condition may be missing. Then materialize "
+        "with these features; for deviations, aggregators=['mean'] is enough."
     )
     return out
 
@@ -1315,9 +1428,8 @@ def materialize(
 ) -> dict:
     """Build the analysis table: one row per event (or per window).
 
-    By default NO derived features are included — pass feature_names explicitly,
-    or the string "__all__" for every registered feature. This is deliberate:
-    features multiply by aggregators, so "everything" grows very fast.
+    By default NO derived features are included: they multiply by aggregators. Pass
+    feature_names, or the string "__all__" for every registered feature.
 
     Args:
         session_id: From create_session.
@@ -1468,8 +1580,8 @@ def run_analysis(
 ) -> dict:
     """Run one analysis on a materialized table.
 
-    Returns a headline only by default — scalars plus the shape of each result
-    frame. Use get_result to page into the rows you actually want.
+    Returns a headline only: scalars and the shape of each result frame. Use
+    get_result for the rows.
 
     Args:
         session_id: From create_session.
@@ -1485,12 +1597,13 @@ def run_analysis(
     s = _session(session_id)
     key = _need_table(s, table)
     kwargs = coerce_params(name, params)
-    if name in OVER_TIME and s.cfg.timestamp_col not in s.tables[key].columns:
+    if name in analyses_by_rows("over_time") and not Rows.of(s.tables[key], s.cfg).over_time:
         raise ToolError(
             "InvalidArgument",
             f"{name} follows channels over time, but {key!r} has one row per event.",
             "Call materialize with kind='tumbling', an `every` such as '1h' and another "
-            "table_name, then run this on that table.",
+            "table_name, then run this on that table. Events cut by build_events(every=...) "
+            "follow each other already.",
         )
     run = s.run_for(key)
     replaced = bool(kwargs) and name in run.ctx.results
@@ -1511,7 +1624,7 @@ def run_analysis(
         )
     payload = render.result_payload(result, max_rows=max_rows, frames=include_frames)
     payload.update(session_id=session_id, table=key)
-    if name in COUNTS_ROWS:
+    if name in analyses_by_rows("independent"):
         payload.update(_windows_caution(s, key))
     if replaced:
         payload["replaced_previous"] = True
@@ -1746,7 +1859,7 @@ def score_features(
             out["delta_cv_balanced_accuracy"] = render.jsonable(delta)
             out["verdict_changed"] = base.get("verdict") != current.get("verdict")
 
-    invented = [e.name for e in s.ledger if e.kind in ("feature", "aggregator")]
+    invented = [e.name for e in s.ledger if e.kind != "builtin"]
     wanted = feature_names or invented
     out["scored"] = _per_feature_metrics(s, run, wanted, key)
     out["selection_bias_caution"] = (
@@ -1800,12 +1913,17 @@ def feature_ledger(session_id: str) -> dict:
         Ledger entries with expression, rationale, measured metrics and verdict.
     """
     s = _session(session_id)
+    entries = s.ledger_as_dicts()
+    for entry in entries:  # the fits themselves are for the saved run, not for reading
+        entry["preview"] = {
+            k: v for k, v in entry["preview"].items() if k not in ("terms", "coefficients")
+        }
     return {
         "session_id": session_id,
         "n_previewed": s.n_previewed,
         "n_searched": s.n_searched,
         "excluded_channels": s.excluded,
-        "entries": s.ledger_as_dicts(),
+        "entries": entries,
     }
 
 
@@ -1952,6 +2070,7 @@ TOOL_FUNCTIONS: list[Callable[..., dict]] = [
     preview_feature,
     try_features,
     create_feature,
+    create_residuals,
     create_aggregator,
     drop_feature,
     materialize,
