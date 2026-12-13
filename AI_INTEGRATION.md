@@ -592,7 +592,8 @@ A model that invents features, measures them on the same data, and keeps the
 winners is doing feature selection on its own evaluation set. Gains reported this
 way are optimistic. Three things push back:
 
-1. `separability` is permutation-tested, so judge `perm_p_value`, not raw accuracy.
+1. `separability` is permutation-tested, so judge `perm_p_value`, not raw accuracy. Its
+   verdict is "undecided" when event length or missing values do as well as the features.
 2. Cross-validation folds are **grouped by asset**, so scores describe unseen
    *assets*, not unseen events, and a feature that memorizes an asset is punished.
 3. `holdout_assets` on `create_session` hides assets from the entire exploration,

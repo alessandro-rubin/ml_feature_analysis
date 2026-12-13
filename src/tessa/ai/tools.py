@@ -22,6 +22,7 @@ import dataclasses
 import functools
 import inspect
 import os
+import textwrap
 import typing
 import warnings
 from itertools import combinations
@@ -47,7 +48,8 @@ from tessa.ai.expressions import compile_aggregator_expression, compile_feature_
 from tessa.ai.session import AgentSession, FeatureLedgerEntry
 from tessa.ai.session import create_session as _new_session
 from tessa.ai.session import get_session
-from tessa.analysis.base import Rows
+from tessa.analysis.base import NullPolicy, Rows
+from tessa.config import Config
 from tessa.analysis.separability import holdout_test
 from tessa.dataset.builder import build as build_events_dict
 from tessa.dataset.regular import recording, regular_windows, suggest_window
@@ -63,6 +65,8 @@ from tessa.features.registry import FeatureRegistry, FeatureSpec
 from tessa.features.residual import make_residual
 from tessa.features.windows import WindowSpec, materialize as materialize_frames
 from tessa.results.store import ResultStore
+
+_TESSA = Path(__file__).resolve().parents[1]
 
 MAX_COLUMNS = 400
 
@@ -431,10 +435,52 @@ def _label_summary(s: AgentSession) -> dict[str, Any]:
             _class_name(r[cc]): int(r["len"]) for r in counts.iter_rows(named=True)
         }
     if ac in labels.columns:
-        summary["assets"] = sorted(str(a) for a in labels[ac].unique().to_list())
+        summary |= _assets(labels[ac].unique().to_list())
     if s.holdout_assets:
-        summary["holdout_assets"] = list(s.holdout_assets)
+        summary["holdout_assets"] = _few(s.holdout_assets)
     return summary
+
+
+# A fleet can have thousands of assets, and every answer stays in the context.
+MAX_LISTED = 50
+
+
+def _few(names: Iterable[Any]) -> list[str]:
+    """The names, or the first ones and how many more there are."""
+    names = [str(n) for n in names]
+    if len(names) <= MAX_LISTED:
+        return names
+    return [*names[:MAX_LISTED], f"and {len(names) - MAX_LISTED} more"]
+
+
+def _assets(names: Iterable[Any]) -> dict[str, Any]:
+    names = sorted(str(n) for n in names)
+    return {"n_assets": len(names), "assets": _few(names)}
+
+
+def _per_asset(counts: dict[str, int]) -> dict[str, float]:
+    """Events per asset, or how they spread over a large fleet."""
+    if len(counts) <= MAX_LISTED:
+        return counts
+    n = list(counts.values())
+    spread = {"fewest": min(n), "median": float(np.median(n)), "most": max(n)}
+    return {"n_assets": len(n), **spread}
+
+
+def _per_asset_class(labels: pl.DataFrame, cfg: Config) -> list[dict[str, Any]]:
+    """Events per asset and class, or per class how many assets have it."""
+    ac, cc = cfg.asset_col, cfg.class_col
+    per = labels.group_by([ac, cc]).len().sort([ac, cc])
+    if per[ac].n_unique() <= MAX_LISTED:
+        return [
+            {"asset": str(r[ac]), "class": _class_name(r[cc]), "n": int(r["len"])}
+            for r in per.iter_rows(named=True)
+        ]
+    per = per.group_by(cc).agg(pl.len().alias("assets"), pl.col("len").median()).sort(cc)
+    return [
+        {"class": _class_name(r[cc]), "n_assets": r["assets"], "median_events_per_asset": r["len"]}
+        for r in per.iter_rows(named=True)
+    ]
 
 
 @tool
@@ -460,7 +506,7 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
         assets = ds.assets
     except Exception as exc:
         raise ToolError("NotFound", f"Could not list assets under {s.cfg.data_root}: {exc}")
-    out["assets"] = assets
+    out |= _assets(assets)
 
     target = asset_id or (assets[0] if assets else None)
     if target:
@@ -491,11 +537,7 @@ def describe_data(session_id: str, asset_id: str | None = None) -> dict:
         out.update(_label_summary(s))
         ac, cc = s.cfg.asset_col, s.cfg.class_col
         if ac in s.labels.columns and cc in s.labels.columns:
-            per = s.labels.group_by([ac, cc]).len().sort([ac, cc])
-            out["events_per_asset_class"] = [
-                {"asset": str(r[ac]), "class": _class_name(r[cc]), "n": int(r["len"])}
-                for r in per.iter_rows(named=True)
-            ]
+            out["events_per_asset_class"] = _per_asset_class(s.labels, s.cfg)
     return out
 
 
@@ -544,8 +586,8 @@ def build_events(
     return {
         "session_id": session_id,
         "n_events": len(s.events),
-        "events_per_asset": per_asset,
-        "holdout_excluded": list(s.holdout_assets),
+        "events_per_asset": _per_asset(per_asset),
+        "holdout_excluded": _few(s.holdout_assets),
         "next": "profile_channels, then create_residuals for the channels that follow load or "
         "weather"
         if s.windows
@@ -1577,6 +1619,7 @@ def run_analysis(
     table: str | None = None,
     include_frames: bool = False,
     max_rows: int = 15,
+    null_policy: str | None = None,
 ) -> dict:
     """Run one analysis on a materialized table.
 
@@ -1590,13 +1633,17 @@ def run_analysis(
         table: Which materialized table to use. Defaults to the active one.
         include_frames: Also inline the (truncated) result frames.
         max_rows: Row cap when include_frames is true.
+        null_policy: For missing values: auto (default), keep, drop_rows, drop_features,
+            largest_block or impute_median.
 
     Returns:
-        Scalars, available frames and arrays, and whether a cached result was replaced.
+        Scalars, available frames and arrays.
     """
     s = _session(session_id)
     key = _need_table(s, table)
     kwargs = coerce_params(name, params)
+    if null_policy is not None:
+        kwargs["null_policy"] = NullPolicy.of(null_policy)
     if name in analyses_by_rows("over_time") and not Rows.of(s.tables[key], s.cfg).over_time:
         raise ToolError(
             "InvalidArgument",
@@ -1608,7 +1655,10 @@ def run_analysis(
     run = s.run_for(key)
     replaced = bool(kwargs) and name in run.ctx.results
     try:
-        result = run.run(name, **kwargs)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("ignore")
+            warnings.simplefilter("always", UserWarning)
+            result = run.run(name, **kwargs)
     except RuntimeError as exc:
         raise ToolError(
             "AnalysisSkipped",
@@ -1626,6 +1676,8 @@ def run_analysis(
     payload.update(session_id=session_id, table=key)
     if name in analyses_by_rows("independent"):
         payload.update(_windows_caution(s, key))
+    if said := _own_warnings(caught):
+        payload["warnings"] = said
     if replaced:
         payload["replaced_previous"] = True
         payload["note"] = (
@@ -1754,6 +1806,17 @@ def characterize_classes(session_id: str, table: str | None = None) -> dict:
     return digest
 
 
+def _own_warnings(caught: list[warnings.WarningMessage], most: int = 4) -> list[str]:
+    """What tessa warned about, without the remarks of the libraries below it.
+
+    A server has no one to read its stderr. Missing values are left out, since the
+    result has them.
+    """
+    said = [str(w.message) for w in caught if Path(w.filename).is_relative_to(_TESSA)]
+    said = [textwrap.shorten(m, 400) for m in said if not m.startswith("prepare_xy")]
+    return list(dict.fromkeys(said))[:most]
+
+
 def _run_all(run, names: tuple[str, ...]) -> list[str]:
     """Run each analysis, returning what failed and why: one must not cost the others."""
     failed = []
@@ -1770,6 +1833,7 @@ def _separability_summary(run) -> dict[str, Any]:
     if not raw or "summary" not in raw:
         return {}
     row = raw["summary"].iloc[0].to_dict()
+    row["missing_values"] = raw.get("missing_values", "none")
     return {k: render.jsonable(v) for k, v in row.items()}
 
 
@@ -1964,7 +2028,7 @@ def confirm_on_holdout(session_id: str, table: str | None = None) -> dict:
         raise ToolError("AnalysisSkipped", f"Could not evaluate the holdout: {exc}")
     return {
         "session_id": session_id,
-        "holdout_assets": list(s.holdout_assets),
+        "holdout_assets": _few(s.holdout_assets),
         "table": key,
         "n_events": len(events),
         "holdout": {k: render.jsonable(v) for k, v in result.items()},

@@ -54,7 +54,8 @@ _PLAYBOOK_UNLABELLED = """\
 5. materialize(aggregators=["mean"], feature_names=[the residuals], sources=[the
    conditions]) — one row per asset and window.
 6. run_analysis("deviations") — every window against the same asset's usual value and
-   against the other assets at the same time. Read the `findings` with get_result.
+   against the other assets at the same time. Read the `findings` with get_result. If
+   `reliable` is false, they are no changes to report: follow the `note`.
 7. Question each finding. Did the conditions change as well? How few samples are behind
    it (a standstill)? Which other channels moved, and do they belong to the same part of
    the machine? view_series with its `peak_event` shows the window itself.
@@ -152,7 +153,9 @@ Refer to the column as `c`:
 # Reading the evidence
 
 - separability is the headline: cv_balanced_accuracy against chance_level, with
-  perm_p_value and a verdict. Trust the p-value, not the raw accuracy.
+  perm_p_value and a verdict. Trust the p-value, not the raw accuracy. "undecided" is no
+  success: `why` names a shortcut that does as well, such as event length, or too few assets.
+- missing_values says what was done about gaps. Report it if it cost rows or features.
 - pairwise gives per-class-pair AUC and Cliff's delta in the `pairs_long` frame.
 - importance gives a blended composite ranking in the `table` frame.
 - run_analysis returns a headline only; use get_result to page into any frame.

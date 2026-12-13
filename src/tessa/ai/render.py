@@ -174,6 +174,13 @@ def array_payload(arr: np.ndarray) -> dict[str, Any]:
     return out
 
 
+def _short_list(value: Any, most: int = MAX_ROWS) -> Any:
+    """A list of names cut to a length that can be read, such as features left out."""
+    if isinstance(value, list) and len(value) > most:
+        return [*value[:most], f"and {len(value) - most} more"]
+    return value
+
+
 def result_payload(result: Any, *, max_rows: int = MAX_ROWS, frames: bool = True) -> dict[str, Any]:
     """Render an :class:`~tessa.results.AnalysisResult` as a headline dict.
 
@@ -183,7 +190,7 @@ def result_payload(result: Any, *, max_rows: int = MAX_ROWS, frames: bool = True
     """
     payload: dict[str, Any] = {
         "analysis": result.name,
-        "scalars": {k: jsonable(v) for k, v in result.scalars.items()},
+        "scalars": {k: _short_list(jsonable(v)) for k, v in result.scalars.items()},
         "frames_available": {name: list(_to_pandas(f).shape) for name, f in result.frames.items()},
         "arrays_available": {name: array_payload(a) for name, a in result.arrays.items()},
     }

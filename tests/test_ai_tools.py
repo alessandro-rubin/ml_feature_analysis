@@ -13,6 +13,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
+from tessa import Config
 from tessa.ai import tools
 from tessa.ai.catalog import analyses_by_rows
 from tessa.ai.demo_data import generate
@@ -767,3 +768,54 @@ def test_the_agent_is_warned_about_p_values_on_windows(built, quick_separability
     assert "pairwise" in _ok(tools.characterize_classes(built))["caution"]
     assert "caution" in _ok(tools.run_analysis(built, "distributions"))
     assert "caution" not in _ok(tools.run_analysis(built, "separability"))
+
+
+# ── missing values, warnings, large fleets ───────────────────────────────────
+
+
+def test_run_analysis_says_what_it_did_about_gaps(built):
+    """The agent could not see that rows had gone: the warning went to the server's stderr."""
+    gaps = "pl.when(pl.col(c).mean() > pl.col(c).median()).then(pl.col(c).mean())"
+    _ok(tools.create_aggregator(built, "sometimes", gaps, "Has no value for half of the events."))
+    table = _ok(tools.materialize(built, table_name="gaps", aggregators=["sometimes", "std"]))
+    said = _ok(tools.run_analysis(built, "distributions"))["scalars"]
+    assert said["missing_strategy"] == "by_feature" and said["n_rows_used"] == table["shape"][0]
+    said = _ok(tools.run_analysis(built, "anomaly"))["scalars"]
+    assert said["missing_strategy"] in ("drop_rows", "largest_block")
+    filled = _ok(tools.run_analysis(built, "anomaly", null_policy="impute_median"))["scalars"]
+    assert "filled with the median" in filled["missing_values"]
+    assert (
+        "largest_block" in tools.run_analysis(built, "anomaly", null_policy="x")["error"]["message"]
+    )
+    assert "complete rows" in _ok(tools.describe_analysis("anomaly"))["missing_values"]
+
+
+def test_run_analysis_passes_on_what_tessa_warns_about(built):
+    _ok(tools.materialize(built, table_name="t", aggregators=["mean"]))
+    out = _ok(
+        tools.run_analysis(
+            built,
+            "separability",
+            params={"n_permutations": 19, "n_repeats": 1, "group_by_asset": False}
+            | {"permute_within_assets": True, "rf_params": {"n_estimators": 5}},
+        )
+    )
+    assert out["scalars"]["verdict"] and out["scalars"]["why"]
+    _ok(tools.materialize(built, table_name="w", aggregators=["mean"], kind="tumbling", every="1m"))
+    warned = _ok(tools.run_analysis(built, "distributions"))["warnings"]
+    assert any("count" in w and "rows as independent" in w for w in warned)
+
+
+def test_a_fleet_of_thousands_does_not_fill_the_context():
+    names = [f"T{i:04d}" for i in range(3000)]
+    listed = tools._assets(names)
+    assert listed["n_assets"] == 3000 and listed["assets"][-1] == "and 2950 more"
+    assert tools._per_asset(dict.fromkeys(names, 7))["median"] == 7
+    labels = pl.DataFrame({"asset_id": names * 2, "class": ["a"] * 3000 + ["b"] * 3000})
+    assert tools._per_asset_class(labels, Config())[0] == {
+        "class": "a",
+        "n_assets": 3000,
+        "median_events_per_asset": 1.0,
+    }
+    few = tools._per_asset_class(labels.head(2), Config())
+    assert few[0] == {"asset": "T0000", "class": "a", "n": 1}
