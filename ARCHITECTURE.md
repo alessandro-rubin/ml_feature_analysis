@@ -45,6 +45,12 @@ Hard constraints derived from the audit:
   engine when needed). No per-event Python loops with `.collect()` inside.
 - **No silent data loss:** null handling, row drops, and capped p-values are
   reported, never swallowed.
+- **Any fleet size, from two assets to thousands.** Small: an answer that so few assets
+  cannot give is "undecided", not "no". Large: no step may compare all assets with each
+  other or loop over them once per shuffle, and nothing that lists assets (agent answers,
+  charts) may grow with the fleet. Measured with 3,000 assets and 30,000 events of 20
+  features on 16 cores: `deviations` 0.6 s, most analyses under 1 minute, `clustering` and
+  `importance_stability` 3, `separability` 6.
 - **One seed to rule them all:** `Config.random_state` is injected into every
   estimator at run time; nothing hardcodes its own seed.
 
@@ -214,13 +220,18 @@ and `.over()` features fall back to in-memory execution.
 
 `prepare_xy(table, policy=...)` is the single sklearn boundary:
 
-- Policies: `drop_rows`, `drop_features(max_null_frac=...)`, `impute(median)`.
+- Every analysis declares what it can work with (`nulls`): `"keep"` for models that
+  take gaps as they are, `"by_feature"` for tests of one feature or pair at a time, and
+  `"complete"` for distances. The default policy, `auto`, follows that, so that no
+  analysis throws away more than it has to (see STATISTICAL_TESTS.md).
+- Explicit policies: `keep`, `drop_rows`, `drop_features(max_null_frac=...)`,
+  `largest_block`, `impute_median`.
 - Under every policy, feature columns null on every row are dropped first,
   with a warning, so a single empty feature can never make `drop_rows`
   discard every event.
-- Always returns a `PreparationReport`: rows in/out, features dropped and why,
-  per-feature null fractions. Listwise deletion without a report is banned by
-  construction (audit §2, `prepare_xy` row-drop issue).
+- Always returns a `PreparationReport`: the strategy, rows in/out, features and assets
+  lost, per-feature null fractions. Each analysis adds it to its result, and an empty
+  table is an error that says what emptied it.
 - Output `PreparedXY` (X as float matrix, y optional, feature names, report)
   is **cached on the run context** so chained analyses share one preparation
   and one model fit where applicable (audit §3, redundant refits).
@@ -273,7 +284,8 @@ shortcuts (`run.importance()`, `run.anomaly()`, …), which share one
 
 - `separability`: permutation-tested CV score — observed grouped-CV accuracy
   vs. the null distribution from label shuffling ⇒ a p-value for "the classes
-  are distinguishable at all".
+  are distinguishable at all". Labels are shuffled between assets as a set, and event
+  length and missing values are tested as shortcuts. The verdict can be "undecided".
 - `embedding_overlap`: PCA/UMAP embedding + silhouette/class-overlap measures
   on labels; visual + quantitative.
 - `cluster_alignment`: unsupervised clustering scored against labels

@@ -2,7 +2,25 @@
 
 ## Unreleased
 
+**When upgrading:** results change for tables with missing values, and `separability` is
+stricter: some earlier "separable" verdicts become "not separable" or "undecided".
+
 ### Added
+- **Missing values are treated as each analysis needs, and every result says how.**
+  Dropping each row with a gap left nothing on a fleet whose machines have different
+  sensors. Now forests keep gaps, tests of one feature use the rows that have it, and
+  analyses that need complete rows take the largest complete table when dropping rows would
+  cost more than 20%. `missing_values` says what was done, `assets_left_out` which machines
+  were lost. `NullPolicy` takes `"auto"` (the new default), `"keep"` and `"largest_block"`
+  as well, and can be given for one analysis: `run.run("anomaly",
+  null_policy="impute_median")`. The agent can choose it too.
+- **`separability` can answer "undecided"**, with the reason under `why`: too few assets, or
+  a shortcut (event length, missing values) that does about as well as the features. On ten
+  kinds of oil well events it said "separable", when the length alone scored the same.
+- `deviations` says when its findings are not to be trusted (`reliable`, `note`): when the
+  typical asset is unusual in more than 10% of its windows, or most windows had no other
+  assets to compare with.
+- `run_analysis` passes on what tessa warns about. It went to the server's stderr.
 - **Exploring data without labels.**
   - `Dataset.windows("1w")` cuts every recording into windows; the agent does the same
     with `build_events(every="1w")`.
@@ -33,6 +51,15 @@
 - `tessa-eval run --first-seed N`, to test on other datasets than those used for tuning.
 
 ### Fixed
+- **`separability` no longer calls noise separable when class and asset go together.** With
+  one class per asset it did in 29% of simulated datasets, as events of one asset are alike.
+  Labels now move between assets as a set, and it is 4%. `holdout_test` does the same.
+- `correlation_structure` no longer reports 0 for features that have no rows in common, and
+  an empty table is an error that says what emptied it, not "needs at least 2 classes".
+- `anomaly(baseline_filter=...)` works on a table with missing values.
+- **Large fleets.** `deviations` compared every asset with every other one; it now takes
+  0.6 s for 3,000 assets. `separability` caps the rows per tree on tables with more than
+  4,000 rows, and tool answers and the `deviations` chart no longer list every asset.
 - **`separability` no longer calls random labels separable on a table of windows.** It
   shuffled labels row by row, although windows of one event are alike. With 24 windows
   per event and random labels, 25 of 40 datasets came out "separable"; it is 2 of 40
@@ -71,7 +98,10 @@
     silently replaced.
 
 ### Changed
-- Tables carry `event_start`, the start of each event, next to `event_id` and `asset_id`.
+- Tables carry `event_start` and `event_end` next to `event_id` and `asset_id`.
+- `separability` averages the accuracy over 10 ways of splitting the assets into folds
+  (`n_repeats`) and reports the lowest and highest. One split could be 5 points off.
+  `permutation_null` is now `between_assets`, `within_asset` or `events` (was `global`).
 - Model runs of `tessa-eval` made before this version no longer count, since the
   prompt and the tools changed.
 - The fixed prompt is about 8k tokens, measured with the tokenizers of three open

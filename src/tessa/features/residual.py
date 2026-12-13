@@ -36,6 +36,8 @@ __all__ = ["ResidualFit", "make_residual"]
 
 _Y, _ASSET = "__channel", "asset_id"
 
+MAX_SAMPLES = 2_000_000
+
 
 @dataclass(frozen=True)
 class ResidualFit:
@@ -92,6 +94,13 @@ def _fit(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return beta / scale
 
 
+def _by_asset(assets: np.ndarray) -> dict[str, np.ndarray]:
+    """The rows of each asset. One sort, however many assets there are."""
+    order = np.argsort(assets, kind="stable")
+    names, first = np.unique(assets[order], return_index=True)
+    return {str(a): own for a, own in zip(names, np.split(order, first[1:]))}
+
+
 def _fit_assets(
     x: np.ndarray, y: np.ndarray, assets: np.ndarray, when: np.ndarray
 ) -> dict[str | None, np.ndarray]:
@@ -100,17 +109,15 @@ def _fit_assets(
     All assets share one response to the drivers and have their own level, except those
     that do respond differently: see :func:`_responds_differently`.
     """
-    names = np.unique(assets)
+    rows = _by_asset(assets)
     centred_x, centred_y = x[:, 1:].copy(), y.copy()
-    for asset in names:
-        own = assets == asset
+    for own in rows.values():
         centred_x[own] -= centred_x[own].mean(axis=0)
         centred_y[own] -= centred_y[own].mean()
     # Common slopes come from within the assets, whose levels differ.
     common = _fit(centred_x, centred_y)
     found: dict[str | None, np.ndarray] = {None: _with_level(common, x, y)}
-    for asset in names:
-        own = assets == asset
+    for asset, own in rows.items():
         if _responds_differently(x[own], y[own], when[own], common):
             found[str(asset)] = _fit(x[own], y[own])
         else:
@@ -148,10 +155,27 @@ def _predict(
     coefficients: dict[str | None, np.ndarray], x: np.ndarray, assets: np.ndarray
 ) -> np.ndarray:
     out = np.empty(len(x))
-    for asset in np.unique(assets):
-        own = assets == asset
-        out[own] = x[own] @ coefficients.get(str(asset), coefficients[None])
+    for asset, own in _by_asset(assets).items():
+        out[own] = x[own] @ coefficients.get(asset, coefficients[None])
     return out
+
+
+def _expected(coefficients: dict[str | None, np.ndarray], terms: list[pl.Expr]) -> pl.Expr:
+    """The terms times the coefficients of the row's asset, or the common ones.
+
+    The asset is searched in a sorted list, not looked up in a table made for every
+    event, which took most of the time with thousands of assets.
+    """
+    common = coefficients[None]
+    known = sorted(a for a in coefficients if a is not None)
+    names, asset = pl.lit(pl.Series(known)), pl.col(_ASSET).cast(pl.String)
+    place = names.search_sorted(asset).clip(0, len(known) - 1)
+    fitted = names.gather(place) == asset
+    expected = pl.lit(0.0)
+    for i, term in enumerate(terms):
+        own = pl.lit(pl.Series([float(coefficients[a][i]) for a in known])).gather(place)
+        expected = expected + pl.when(fitted).then(own).otherwise(float(common[i])) * term
+    return expected
 
 
 def _explained(
@@ -162,7 +186,7 @@ def _explained(
         return None
     fitted = _fit_assets(*(v[~left_out] for v in (x, y, assets, when)))
     x, y, assets = x[left_out], y[left_out], assets[left_out]
-    total = sum(float(np.var(y[assets == a]) * np.sum(assets == a)) for a in np.unique(assets))
+    total = sum(float(np.var(y[own]) * len(own)) for own in _by_asset(assets).values())
     missed = float(np.sum((y - _predict(fitted, x, assets)) ** 2))
     return 1 - missed / total if total > 0 else None
 
@@ -204,7 +228,8 @@ def make_residual(
     registry : FeatureRegistry, optional
         Defaults to the process-wide registry.
     samples_per_event : int, default 200
-        At most this many samples of an event enter the fit, evenly spaced.
+        At most this many samples of an event enter the fit, evenly spaced. Fewer when
+        there are so many events that the fit would take more than ``MAX_SAMPLES``.
 
     Raises
     ------
@@ -216,6 +241,7 @@ def make_residual(
     name = name or f"{channel}__residual"
     terms = _terms(drivers, memory)
     y = pl.col(channel).cast(pl.Float64)
+    samples_per_event = min(samples_per_event, max(MAX_SAMPLES // max(len(events), 1), 1))
     keep = pl.all_horizontal(pl.col(_Y, *terms).is_finite())
     thin = pl.int_range(pl.len()) % (pl.len() // samples_per_event + 1) == 0
     queries = [
@@ -248,30 +274,13 @@ def make_residual(
     explained = _explained(x, values, assets, when, (order % 2 == 0).to_numpy())
     residual = values - _predict(coefficients, x, assets)
 
-    known = [a for a in coefficients if a is not None]
-
-    def factory() -> pl.Expr:
-        expected = pl.lit(0.0)
-        for i, term in enumerate(terms.values()):
-            common = float(coefficients[None][i])
-            factor = (
-                pl.col(_ASSET)
-                .cast(pl.String)
-                .replace_strict(
-                    known,
-                    [float(coefficients[a][i]) for a in known],
-                    default=common,
-                    return_dtype=pl.Float64,
-                )
-                if known
-                else pl.lit(common)
-            )
-            expected = expected + factor * term
-        rest = y - expected
-        return rest if where is None else pl.when(where).then(rest)
+    expected = _expected(coefficients, list(terms.values()))
+    rest = y - expected
+    # Made once: the factory is called for every event.
+    expression = rest if where is None else pl.when(where).then(rest)
 
     target = registry if registry is not None else default_registry()
-    target.register(FeatureSpec(name=name, deps=(channel, *drivers), factory=factory))
+    target.register(FeatureSpec(name=name, deps=(channel, *drivers), factory=lambda: expression))
     return ResidualFit(
         name=name,
         channel=channel,

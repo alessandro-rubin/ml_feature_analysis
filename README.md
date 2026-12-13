@@ -280,6 +280,9 @@ Mind its limits:
   an unusual week nearby, which is what chance gives.
 - It needs at least three machines of a kind, and a change that lasts for most of the
   recording counts as usual.
+- It needs machines with one usual state. On oil wells recorded a few hours at a time, at
+  another level each time, it did no better than chance. The result says when that is the
+  case (`reliable`).
 
 ### Saved runs
 
@@ -364,10 +367,13 @@ v0.4. The toolkit covers the full mission scope:
   classifier / cross-validated classifier (grouped CV), importance
   stability, stratified runs.
 - **Separability** — permutation-tested "are the classes distinguishable
-  at all?" with effect sizes and a plain-language verdict.
-- **Unsupervised** — deviations from a machine's own past and from its peers, anomaly ensemble (IsolationForest + LOF + robust
-  Mahalanobis) with per-feature attribution, clustering + validation,
-  changepoint (CUSUM), correlation structure.
+  at all?", checked against shortcuts such as event length, with effect sizes and a
+  plain-language verdict, which can be "undecided".
+- **Missing values** — every analysis does what suits it and reports it: gaps are kept,
+  judged per feature, or the largest complete table is used.
+- **Unsupervised** — deviations from a machine's own past and from its peers, anomaly
+  ensemble (IsolationForest + LOF + robust Mahalanobis) with per-feature attribution,
+  clustering + validation, changepoint (CUSUM), correlation structure.
 - **Semi-supervised** — label spreading, PU learning.
 - **Relations** (exploratory) — lagged relations, MI network.
 - **Consumption** — `Run` notebook facade, `ResultStore` with a
