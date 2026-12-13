@@ -92,7 +92,14 @@ def _labels_with_numeric_extra() -> pl.DataFrame:
 def test_build_records_label_columns(fake_data: Config):
     events = build(_labels_with_numeric_extra(), fake_data)
     assert isinstance(events, EventFrames)
-    assert events.label_cols == ("event_id", "asset_id", "class", "severity", "replacement_type")
+    assert events.label_cols == (
+        "event_id",
+        "asset_id",
+        "event_start",
+        "class",
+        "severity",
+        "replacement_type",
+    )
     first = next(iter(events))
     assert events.subset([first]).label_cols == events.label_cols
 

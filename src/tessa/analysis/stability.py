@@ -36,6 +36,7 @@ from tessa.analysis.base import AnalysisContext, prepare_xy, warn_if_events_repe
 class ImportanceStability:
     name: str = "importance_stability"
     requires: tuple[str, ...] = ()
+    needs_rows: str = "independent"
     n_bootstrap: int = 50
     top_k: int = 10
     ci: float = 0.95
@@ -95,7 +96,7 @@ class ImportanceStability:
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
-        warn_if_events_repeat(prep, "The intervals of ImportanceStability")
+        warn_if_events_repeat(ctx, "The intervals of ImportanceStability")
         X = prep.X.values
         y = prep.y
         rng = np.random.default_rng(ctx.cfg.random_state)

@@ -133,6 +133,7 @@ def _vmeasure_perm_test(
 class ClusterValidation:
     name: str = "cluster_validation"
     requires: tuple[str, ...] = ()
+    needs_rows: str = "independent"
     needs_labels: str = "none"
     n_permutations: int = 500
     hopkins_n_samples: int | None = None
@@ -150,7 +151,7 @@ class ClusterValidation:
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
         if prep.y is not None:
-            warn_if_events_repeat(prep, "The p-values of ClusterValidation")
+            warn_if_events_repeat(ctx, "The p-values of ClusterValidation")
         X = StandardScaler().fit_transform(prep.X)
         y = prep.y
         rng = np.random.default_rng(ctx.cfg.random_state)

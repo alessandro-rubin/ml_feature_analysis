@@ -36,6 +36,55 @@ def asset_column(columns: Iterable[str], cfg: Config) -> str | None:
     return next((c for c in id_cols_for(cfg) if c != "event_id" and c in present), None)
 
 
+@dataclass(frozen=True)
+class Rows:
+    """What one row of an analysis table is.
+
+    A table of events and a table of windows look alike, but what is sound on one is
+    not on the other: windows of one event are no independent observations, and
+    events without an order in time have no changepoints. Every analysis takes the
+    answer from here (:attr:`AnalysisContext.rows`) instead of guessing by itself.
+
+    ``event``, ``asset`` and ``time`` are column names, ``None`` when the table has no
+    such column. ``independent`` is false when events have several rows each.
+    ``over_time`` says whether consecutive rows of a series are consecutive in time;
+    ``None`` when the table does not tell, as for a frame without ids and timestamps.
+    """
+
+    event: str | None
+    asset: str | None
+    time: str | None
+    independent: bool
+    over_time: bool | None
+
+    @property
+    def series(self) -> str | None:
+        """The column that tells separate time series apart."""
+        return self.asset if self.independent or self.event is None else self.event
+
+    @classmethod
+    def of(cls, df: pl.DataFrame, cfg: Config) -> "Rows":
+        event = "event_id" if "event_id" in df.columns else None
+        asset = asset_column(df.columns, cfg)
+        time = next((c for c in (cfg.timestamp_col, "event_start") if c in df.columns), None)
+        independent = event is None or df[event].n_unique() == df.height
+        if time is None:
+            over_time = None if event is None else False
+        elif time == cfg.timestamp_col:
+            over_time = True
+        else:
+            over_time = independent and _regular(df, asset, time)
+        return cls(event, asset, time, independent, over_time)
+
+
+def _regular(df: pl.DataFrame, asset: str | None, time: str) -> bool:
+    """Whether most rows follow the one before at the smallest distance: a regular grid."""
+    steps = pl.col(time).sort().diff()
+    found = df.select(steps.over(asset, mapping_strategy="explode") if asset else steps)
+    found = found.to_series().drop_nulls()
+    return len(found) > 0 and bool((found == found.min()).mean() > 0.5)
+
+
 def seeded(params: dict, cfg: Config) -> dict:
     """Return ``params`` with ``random_state`` filled from ``cfg`` if unset.
 
@@ -116,7 +165,8 @@ class AnalysisContext:
     skipped by :func:`run_analyses`).
     `label_filter` restricts rows (e.g. {"class": ["TP", "FP"]}).
     `stratify_by` is consumed by the Stratified wrapper, not by base analyses.
-    `results` accumulates outputs keyed by analysis name.
+    `results` accumulates outputs keyed by analysis name, and `skipped` the reason why an
+    analysis was not run.
     `null_policy` governs null handling at the sklearn boundary.
     `label_cols` are label-metadata columns (e.g. the ``label_cols`` of the
     :class:`~tessa.dataset.EventFrames` the table was built from): kept in
@@ -132,6 +182,7 @@ class AnalysisContext:
     stratify_by: str | None = None
     output_dir: str | None = None
     results: dict[str, Any] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
     null_policy: NullPolicy = field(default_factory=NullPolicy)
     label_cols: tuple[str, ...] = ()
     _xy_cache: dict[tuple, "PreparedXY"] = field(default_factory=dict, repr=False)
@@ -145,6 +196,11 @@ class AnalysisContext:
         for col, allowed in self.label_filter.items():
             out = out.filter(pl.col(col).is_in(allowed))
         return out
+
+    @property
+    def rows(self) -> Rows:
+        """What one row of the (filtered) table is."""
+        return Rows.of(self.filtered(), self.cfg)
 
     def invalidate_cache(self) -> None:
         """Clear cached prepared matrices (call after mutating `df`)."""
@@ -307,45 +363,42 @@ def asset_groups(prep: PreparedXY, ctx: AnalysisContext) -> np.ndarray | None:
     return None if col is None else prep.ids[col].to_numpy()
 
 
-def warn_if_events_repeat(prep: PreparedXY, what: str) -> None:
+def warn_if_events_repeat(ctx: AnalysisContext, what: str) -> None:
     """Say that ``what`` is too confident when events have several rows each (windows)."""
-    if prep.ids is not None and "event_id" in prep.ids.columns:
-        n_events, n_rows = prep.ids["event_id"].nunique(), len(prep.ids)
-        if n_events < n_rows:
-            warnings.warn(
-                f"{what} count {n_rows} rows as independent, but they come from {n_events} "
-                "events: they look far more certain than they are. Use one row per event; "
-                "SeparabilityTest takes windows into account.",
-                stacklevel=3,
-            )
+    rows = ctx.rows
+    if not rows.independent:
+        df = ctx.filtered()
+        warnings.warn(
+            f"{what} count {df.height} rows as independent, but they come from "
+            f"{df[rows.event].n_unique()} events: they look far more certain than they are. "
+            "Use one row per event; SeparabilityTest takes windows into account.",
+            stacklevel=3,
+        )
 
 
 def rows_over_time(
     ctx: AnalysisContext, channels: list[str] | None = None
-) -> tuple[pd.DataFrame, str | None, list[str]]:
-    """The table in time order, its asset column and its channels.
+) -> tuple[pd.DataFrame, Rows, list[str]]:
+    """The table in time order, what its rows are, and its channels.
 
-    For the analyses that follow channels over time, which take rows over time
-    (samples or windows) rather than one row per event. Ids and label columns are
-    never channels, whatever their dtype. Without a timestamp column the rows are
-    taken in the order they come, with a warning.
+    For the analyses that follow channels over time. Ids and label columns are never
+    channels, whatever their dtype. Rows that are not known to follow each other in
+    time are taken in the best order there is, with a warning.
     """
+    rows = ctx.rows
     df = ctx.filtered().to_pandas()
-    ts_col = ctx.cfg.timestamp_col
-    asset_col = asset_column(df.columns, ctx.cfg)
-    if ts_col in df.columns:
-        by = [c for c in (asset_col, ts_col) if c is not None]
+    if by := [c for c in (rows.asset, rows.time) if c is not None and rows.time is not None]:
         df = df.sort_values(by).reset_index(drop=True)
-    else:
+    if not rows.over_time:
         warnings.warn(
-            f"No {ts_col!r} column: the rows are taken to be in time order. A table "
-            "with one row per event has no time axis; use samples or windows.",
+            "The rows of this table do not follow each other in time, as far as it tells: "
+            "there is no time axis. Use a table of windows, or events cut at regular times.",
             stacklevel=3,
         )
     if channels is None:
-        skip = {ctx.target_col, ts_col, *id_cols_for(ctx.cfg), *ctx.label_cols}
+        skip = {ctx.target_col, rows.time, *id_cols_for(ctx.cfg), *ctx.label_cols}
         channels = [c for c in df.select_dtypes(include="number").columns if c not in skip]
-    return df, asset_col, channels
+    return df, rows, channels
 
 
 @dataclass(frozen=True)
@@ -450,23 +503,33 @@ class Analysis(Protocol):
     # "partial" — works with sparse labels (semi-supervised),
     # "none" — runs without labels (and may compare with them when there are some).
     needs_labels: str
+    # "any"         — every table will do (default),
+    # "independent" — p-values or intervals count rows: one row per event, or it warns,
+    # "over_time"   — follows channels over time: windows, or events at regular times.
+    needs_rows: str
 
     def run(self, ctx: AnalysisContext) -> Any: ...
 
 
-def _labels_available(a: Analysis, ctx: AnalysisContext) -> bool:
+def _why_not(a: Analysis, ctx: AnalysisContext) -> str | None:
+    """What the table lacks for this analysis, or ``None`` when it can run."""
     needs = getattr(a, "needs_labels", "full")
-    if needs == "none":
-        return True
-    return ctx.target_col is not None
+    if needs != "none" and ctx.target_col is None:
+        return f"it requires labels (needs_labels={needs!r}) but the context has target_col=None"
+    if getattr(a, "needs_rows", "any") == "over_time" and ctx.rows.over_time is False:
+        return (
+            "it follows channels over time, but this table has one row per event; use windows "
+            "(WindowSpec.tumbling), or events cut at regular times"
+        )
+    return None
 
 
 def run_analyses(analyses: list[Analysis], ctx: AnalysisContext) -> dict[str, Any]:
     """Topo-sort by `requires` and execute. Stores each result on ctx.results.
 
-    Analyses whose label requirement isn't met by the context (e.g. a
-    supervised analysis on a context with ``target_col=None``) are skipped
-    with a warning, along with anything that depends on them.
+    Analyses that the table cannot serve (a supervised one on a context with
+    ``target_col=None``, one over time on a table of events) are skipped with a
+    warning, along with anything that depends on them. ``ctx.skipped`` has the reasons.
     """
     by_name = {a.name: a for a in analyses}
     ordered: list[Analysis] = []
@@ -493,21 +556,12 @@ def run_analyses(analyses: list[Analysis], ctx: AnalysisContext) -> dict[str, An
     skipped: set[str] = set()
     for a in ordered:
         dep_skipped = [d for d in a.requires if d in skipped]
-        if dep_skipped:
+        why = f"depends on skipped {dep_skipped}" if dep_skipped else _why_not(a, ctx)
+        if why:
             skipped.add(a.name)
-            warnings.warn(
-                f"Skipping analysis '{a.name}': depends on skipped {dep_skipped}.",
-                stacklevel=2,
-            )
+            ctx.skipped[a.name] = why
+            warnings.warn(f"Skipping analysis '{a.name}': {why}.", stacklevel=2)
             continue
-        if not _labels_available(a, ctx):
-            skipped.add(a.name)
-            warnings.warn(
-                f"Skipping analysis '{a.name}': it requires labels "
-                f"(needs_labels={getattr(a, 'needs_labels', 'full')!r}) but the "
-                "context has target_col=None.",
-                stacklevel=2,
-            )
-            continue
+        ctx.skipped.pop(a.name, None)
         ctx.results[a.name] = a.run(ctx)
     return ctx.results

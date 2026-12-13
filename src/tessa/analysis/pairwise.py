@@ -135,6 +135,7 @@ class PairwiseSeparability:
 
     name: str = "pairwise"
     requires: tuple[str, ...] = ()
+    needs_rows: str = "independent"
     pairs: list[tuple[str, str]] | None = None
     top_n: int | None = None
     bootstrap_n: int = 0
@@ -224,7 +225,7 @@ class PairwiseSeparability:
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
-        warn_if_events_repeat(prep, "The p-values of PairwiseSeparability")
+        warn_if_events_repeat(ctx, "The p-values of PairwiseSeparability")
         X = prep.X.values
         y_str = np.array(prep.class_names)[prep.y]
 

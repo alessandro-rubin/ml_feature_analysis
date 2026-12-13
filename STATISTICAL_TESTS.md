@@ -10,6 +10,7 @@ several independent angles.
 ## Contents
 - [When to reach for what](#when-to-reach-for-what)
 - [One row per event](#one-row-per-event)
+- [Deviations](#deviations)
 - [Multiple-testing correction](#multiple-testing-correction)
 - [Effect sizes and distribution distances](#effect-sizes-and-distribution-distances)
 - [DistributionAnalysis — group differences across all classes](#distributionanalysis)
@@ -28,6 +29,7 @@ several independent angles.
 | Is the per-feature p-value real with N≈90 features? | BH-FDR adjusted p | Bonferroni for strict family-wise control |
 | Is the classifier really above chance? | `CrossValidatedClassifier` (acc) | MCC, balanced accuracy, ROC-AUC, Brier, ECE |
 | Are the "important" features stable? | `FeatureImportance` (composite) | `ImportanceStability` (bootstrap CI + top-k fraction + method agreement) |
+| Did one machine change, without labels? | `Deviations` | another channel or the maintenance log: never the same feature |
 | Do clusters reflect the class labels? | `ClusterAnalysis` (ARI) | `ClusterValidation` (Hopkins + ARI/V-measure permutation p) |
 
 ## One row per event
@@ -39,6 +41,33 @@ random labels with 24 windows per event, 39 of 40 datasets had a "significant" f
 after BH-FDR. These analyses therefore warn on such a table; give them one row per event.
 `SeparabilityTest` and `holdout_test` shuffle one label per event and can be used on
 windows.
+
+## Deviations
+
+For *"which machine changed, when and in what?"* without labels.
+
+Each value is reduced by the median of the *other* machines at the same time, then by the
+machine's own median. The rest is divided by a robust standard deviation (from the MAD of
+all machines, more for one whose window-to-window steps are larger than most). The
+threshold is the normal quantile for a 5% chance of any finding among all windows and
+features, widened because the standard deviation is itself estimated, from fewer
+independent values the smoother the signal.
+
+Measured on 40 simulated fleets per setting in which nothing happened, share with at least
+one finding (aim: 5%):
+
+| Fleet | no memory | memory 0.5 | memory 0.9 |
+|---|---|---|---|
+| 5 machines, 90 weeks, 20 features | 5% | 3% | 0% |
+| 10 machines, 50 weeks, 50 features | 10% | 10% | 13% |
+| 3 machines, 30 weeks, 10 features | 3% | 0% | 3% |
+
+Memory is the correlation of a window with the one before. A change of 6 standard
+deviations lasting 3 windows is found in 73 to 93% of cases, one of 4 in 10 to 27%. One
+that lasts for most of the recording becomes the usual state.
+
+`changepoint` (CUSUM) assumes independent samples. On series with memory 0.5 or more and
+no change it raised an alarm in 200 of 200 cases.
 
 ## Multiple-testing correction
 

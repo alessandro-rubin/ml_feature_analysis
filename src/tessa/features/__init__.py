@@ -5,6 +5,7 @@ from tessa.features.aggregates import (
     default_registry as default_aggregator_registry,
 )
 from tessa.features.materialize import to_period, to_per_sample, to_windowed
+from tessa.features.residual import ResidualFit, make_residual
 from tessa.features.windows import WindowSpec, materialize
 from tessa.features.registry import (
     FeatureRegistry,
@@ -18,10 +19,12 @@ __all__ = [
     "AggregatorRegistry",
     "FeatureRegistry",
     "FeatureSpec",
+    "ResidualFit",
     "aggregate",
     "default_aggregator_registry",
     "default_feature_registry",
     "feature",
+    "make_residual",
     "to_per_sample",
     "to_windowed",
     "to_period",

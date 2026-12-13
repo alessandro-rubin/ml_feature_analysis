@@ -656,6 +656,40 @@ def _b_changepoint(res: AnalysisResult) -> list[Figure]:
     return [fig] if fig is not None else []
 
 
+def _b_deviations(res: AnalysisResult) -> list[Figure]:
+    """When each asset changed: one line per asset, one bar per finding."""
+    if "findings" not in res.frames or "windows" not in res.frames:
+        return []
+    found, windows = _pdf(res.frames["findings"]), _pdf(res.frames["windows"])
+    if windows.empty:
+        return []
+    asset_col = windows.columns[0]
+    assets = sorted(windows[asset_col].astype(str).unique(), reverse=True)
+    fig, ax = plt.subplots(figsize=(9, max(2.5, 1.0 * len(assets) + 1)))
+    for y, asset in enumerate(assets):
+        times = pd.to_datetime(windows.loc[windows[asset_col].astype(str) == asset, "time"])
+        ax.hlines(y, times.min(), times.max(), color=stat_plots.AXIS, lw=1, zorder=0)
+        own = found[found[asset_col].astype(str) == asset].head(4).sort_values("start")
+        for i, row in enumerate(own.itertuples()):
+            start, end = pd.Timestamp(row.start), pd.Timestamp(row.end)
+            color = stat_plots.CATEGORICAL[0 if row.shift >= 0 else 7]
+            ax.barh(y, end - start, left=start, height=0.22, color=color, edgecolor="white")
+            ax.text(
+                start,
+                y + (0.14, -0.14, 0.3, -0.3)[i],  # neighbours in time never share a height
+                f"{row.feature.split('__')[0]} {row.shift:+.3g}",
+                va="bottom" if i % 2 == 0 else "top",
+                fontsize=7,
+                color=stat_plots.INK_SECONDARY,
+            )
+    ax.set_yticks(range(len(assets)), assets)
+    ax.set_ylim(-0.6, len(assets) - 0.4)
+    ax.set_xlabel("blue = higher than usual, red = lower; size of the shift in the feature's unit")
+    ax.set_title(f"When each asset changed ({len(found)} findings, the strongest shown)")
+    fig.tight_layout()
+    return [fig]
+
+
 def _lag_label(leading: str, following: str, lag: int) -> str:
     if lag < 0:  # runs saved before 0.5 kept the order of the pair, with a signed lag
         leading, following, lag = following, leading, -lag
@@ -864,6 +898,7 @@ _DISPATCH: dict[str, Callable[[AnalysisResult], list[Figure]]] = {
     "correlation_structure": _b_correlation_structure,
     "mi_network": _b_mi_network,
     "changepoint": _b_changepoint,
+    "deviations": _b_deviations,
     "lagged_relations": _b_lagged_relations,
     "label_spreading": _b_label_spreading,
     "pu_learning": _b_pu_learning,

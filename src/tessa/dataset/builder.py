@@ -23,6 +23,11 @@ from asset_loader import AsofStrategy, DuplicatePolicy, MergeStrategy, load_even
 from tessa.config import Config
 
 
+EVENT_START = "event_start"
+"""Column that :meth:`Event.attach_to` adds: when the event began. It survives into a
+table with one row per event, which otherwise would not know its place in time."""
+
+
 @dataclass(frozen=True)
 class Event:
     """One labelled event.
@@ -50,11 +55,11 @@ class Event:
 
     @property
     def label_cols(self) -> tuple[str, ...]:
-        """Columns :meth:`attach_to` adds: ``event_id``, ``asset_id`` and every label key."""
-        return ("event_id", "asset_id", *self.label)
+        """Columns :meth:`attach_to` adds: the ids, the start and every label key."""
+        return ("event_id", "asset_id", EVENT_START, *self.label)
 
     def attach_to(self, lf: pl.LazyFrame) -> pl.LazyFrame:
-        """Add ``event_id``, ``asset_id`` and label columns to ``lf``.
+        """Add ``event_id``, ``asset_id``, ``event_start`` and label columns to ``lf``.
 
         Returns
         -------
@@ -66,6 +71,7 @@ class Event:
         cols = [
             pl.lit(self.event_id).alias("event_id"),
             pl.lit(self.asset_id).alias("asset_id"),
+            pl.lit(self.start).alias(EVENT_START),
         ]
         for k, v in self.label.items():
             cols.append(pl.lit(v).alias(k))
@@ -225,12 +231,12 @@ def build(
     EventFrames
         Mapping from ``event_id`` to a LazyFrame for that event, sorted
         by timestamp and decorated with constant ``event_id``,
-        ``asset_id``, and label columns. Its ``label_cols`` attribute
+        ``asset_id``, ``event_start`` and label columns. Its ``label_cols`` attribute
         lists those columns, so the materialisers never aggregate them
         as signals, whatever their dtype; its ``windows`` attribute
         records each event's ``(asset_id, start, end)``.
     """
-    out = EventFrames(label_cols=["event_id", "asset_id", *_label_extras(labels, cfg)])
+    out = EventFrames(label_cols=["event_id", "asset_id", EVENT_START, *_label_extras(labels, cfg)])
     for ev in iter_events(labels, cfg):
         lf = load_event(
             ev.asset_id,

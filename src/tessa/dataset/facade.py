@@ -30,6 +30,7 @@ from tessa.dataset.availability import (
     data_availability,
 )
 from tessa.dataset.builder import EventFrames, build
+from tessa.dataset.regular import regular_windows
 
 
 @dataclass
@@ -70,6 +71,24 @@ class Dataset:
         agree.
         """
         return load_event(asset_id, start, end, self.cfg, columns=columns)
+
+    def windows(
+        self,
+        every: str,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        min_coverage: float = 0.5,
+    ) -> pl.DataFrame:
+        """A label table without labels: every recording cut into windows of length
+        ``every`` (see :func:`~tessa.dataset.regular.regular_windows`)."""
+        return regular_windows(
+            self.cfg,
+            every,
+            assets=self.assets,
+            start=start,
+            end=end,
+            min_coverage=min_coverage,
+        )
 
     def events(
         self,

@@ -125,10 +125,14 @@ def to_per_sample(
     """
     reg = feature_registry or default_features()
     specs = _resolve_features(feature_names, reg)
-    out = lf
+    # Features that do not build on each other go into one step, where polars computes
+    # what they share, such as the same rolling mean, only once.
+    out, step = lf, []
     for spec in specs:
-        out = out.with_columns(spec.expr())
-    return out
+        if {s.name for s in step} & set(spec.deps):
+            out, step = out.with_columns(s.expr() for s in step), []
+        step.append(spec)
+    return out.with_columns(s.expr() for s in step) if step else out
 
 
 # ── Windowed (groupby_dynamic) ───────────────────────────────────────────────

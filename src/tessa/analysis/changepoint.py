@@ -97,6 +97,7 @@ class ChangepointDetection:
     name: str = "changepoint"
     requires: tuple[str, ...] = ()
     needs_labels: str = "none"
+    needs_rows: str = "over_time"
     drift: float = 0.5
     threshold: float = 12.0
     baseline_frac: float = 0.25
@@ -104,9 +105,9 @@ class ChangepointDetection:
     channels: list[str] | None = None  # default: all numeric columns but ids and labels
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        df, asset_col, channels = rows_over_time(ctx, self.channels)
-        ts_col = ctx.cfg.timestamp_col
-        groups = [(None, df)] if asset_col is None else list(df.groupby(asset_col, sort=False))
+        df, kind, channels = rows_over_time(ctx, self.channels)
+        ts_col = kind.time
+        groups = [(None, df)] if kind.asset is None else list(df.groupby(kind.asset, sort=False))
 
         rows = []
         too_short = 0
@@ -128,7 +129,7 @@ class ChangepointDetection:
                             "asset_id": asset,
                             "channel": ch,
                             "position": pos,
-                            "timestamp": (g[ts_col].iloc[pos] if ts_col in g.columns else None),
+                            "timestamp": (None if ts_col is None else g[ts_col].iloc[pos]),
                             "direction": cp["direction"],
                             "statistic": float(cp["statistic"]),
                         }

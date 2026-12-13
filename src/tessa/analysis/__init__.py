@@ -20,6 +20,7 @@ from tessa.analysis.cluster_validation import ClusterValidation
 from tessa.analysis.correlation import CorrelationStructure
 from tessa.analysis.clustering import ClusterAnalysis
 from tessa.analysis.cv_classifier import CrossValidatedClassifier
+from tessa.analysis.deviations import Deviations
 from tessa.analysis.distributions import DistributionAnalysis
 from tessa.analysis.importance import FeatureImportance
 from tessa.analysis.pairwise import PairwiseSeparability
@@ -46,6 +47,7 @@ __all__ = [
     "AnomalyDetection",
     "ChangepointDetection",
     "CorrelationStructure",
+    "Deviations",
     "LabelSpreadingAnalysis",
     "LaggedRelations",
     "MutualInfoNetwork",

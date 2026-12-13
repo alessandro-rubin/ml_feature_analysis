@@ -65,13 +65,12 @@ def _cv_balanced_accuracy(model: Any, X: np.ndarray, y: np.ndarray, plan: CVPlan
     return float(np.mean(scores)) if scores else float("nan")
 
 
-def _shared_events(prep: PreparedXY) -> np.ndarray | None:
+def _shared_events(prep: PreparedXY, ctx: AnalysisContext) -> np.ndarray | None:
     """The event of every row when events have several rows, each with one class."""
-    if prep.ids is None or "event_id" not in prep.ids.columns:
+    rows = ctx.rows
+    if rows.independent:
         return None
-    events = prep.ids["event_id"]
-    if events.is_unique:
-        return None
+    events = prep.ids[rows.event]
     if (pd.Series(prep.y).groupby(events.to_numpy()).nunique() > 1).any():
         warnings.warn(
             "Some events carry more than one class, so labels are shuffled row by row. "
@@ -217,7 +216,7 @@ class SeparabilityTest:
         # them again in each worker only slows the test down.
         model.set_params(n_jobs=1)
         rng = np.random.RandomState(ctx.cfg.random_state)
-        events = _shared_events(prep)
+        events = _shared_events(prep, ctx)
         perm_scores = np.asarray(
             Parallel(n_jobs=-1)(
                 delayed(_cv_balanced_accuracy)(

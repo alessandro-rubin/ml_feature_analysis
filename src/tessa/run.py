@@ -33,6 +33,7 @@ from tessa.analysis import (
     ClusterAnalysis,
     ClusterValidation,
     CrossValidatedClassifier,
+    Deviations,
     DistributionAnalysis,
     FeatureImportance,
     ImportanceStability,
@@ -59,6 +60,7 @@ _ANALYSES = {
     "label_spreading": LabelSpreadingAnalysis,
     "pu_learning": PULearningAnalysis,
     "changepoint": ChangepointDetection,
+    "deviations": Deviations,
     "correlation_structure": CorrelationStructure,
     "lagged_relations": LaggedRelations,
     "mi_network": MutualInfoNetwork,
@@ -100,14 +102,12 @@ class Run:
         if kwargs or name not in self.ctx.results:
             analysis = _ANALYSES[name](**kwargs)
             run_analyses([analysis], self.ctx)
-        if name not in self.ctx.results:  # skipped (e.g. labels missing)
-            raise RuntimeError(
-                f"Analysis {name!r} was skipped — does it need labels the context doesn't have?"
-            )
+        if name not in self.ctx.results:
+            raise RuntimeError(f"Analysis {name!r} was skipped: {self.ctx.skipped[name]}.")
         return AnalysisResult.from_raw(name, self.ctx.results[name])
 
     def run_all(self, names: list[str] | None = None, **per_analysis_kwargs) -> dict:
-        """Run several analyses (default: every one the labels allow).
+        """Run several analyses (default: every one that the labels and rows allow).
 
         ``pu_learning`` is only among the defaults when its arguments are given, as in
         ``run_all(pu_learning={"positive_label": "fault"})``: there is no default for
@@ -162,6 +162,9 @@ class Run:
 
     def changepoint(self, **kw) -> AnalysisResult:
         return self.run("changepoint", **kw)
+
+    def deviations(self, **kw) -> AnalysisResult:
+        return self.run("deviations", **kw)
 
     def correlation_structure(self, **kw) -> AnalysisResult:
         return self.run("correlation_structure", **kw)

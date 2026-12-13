@@ -100,11 +100,12 @@ class DistributionAnalysis:
 
     name: str = "distributions"
     requires: tuple[str, ...] = ()
+    needs_rows: str = "independent"
     quantiles: tuple[float, ...] = (0.05, 0.25, 0.5, 0.75, 0.95)
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         prep = prepare_xy(ctx)
-        warn_if_events_repeat(prep, "The p-values of DistributionAnalysis")
+        warn_if_events_repeat(ctx, "The p-values of DistributionAnalysis")
         X = prep.X
         y_str = np.array(prep.class_names)[prep.y]
 

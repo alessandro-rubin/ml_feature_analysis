@@ -98,13 +98,14 @@ class LaggedRelations:
     name: str = "lagged_relations"
     requires: tuple[str, ...] = ()
     needs_labels: str = "none"
+    needs_rows: str = "over_time"
     reference: str | None = None  # channel to relate everything to
     max_lag: int = 24
     max_channels: int = 30
     channels: list[str] | None = None
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        df, asset_col, channels = rows_over_time(ctx, self.channels)
+        df, kind, channels = rows_over_time(ctx, self.channels)
         if self.reference is not None and self.reference not in channels:
             raise ValueError(f"reference {self.reference!r} not a numeric channel")
         if len(channels) > self.max_channels and self.reference is None:
@@ -121,11 +122,10 @@ class LaggedRelations:
         )
 
         # Time runs on within an event, or within an asset, but not from one to the next.
-        key = "event_id" if "event_id" in df.columns else asset_col
         series = (
             [np.arange(len(df))]
-            if key is None
-            else list(df.groupby(key, sort=False).indices.values())
+            if kind.series is None
+            else list(df.groupby(kind.series, sort=False).indices.values())
         )
         lagged = _lagged_rows(series, self.max_lag)
         values = {
