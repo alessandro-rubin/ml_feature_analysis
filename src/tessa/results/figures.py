@@ -656,19 +656,32 @@ def _b_changepoint(res: AnalysisResult) -> list[Figure]:
     return [fig] if fig is not None else []
 
 
+MAX_TIMELINES = 15
+
+
 def _b_deviations(res: AnalysisResult) -> list[Figure]:
-    """When each asset changed: one line per asset, one bar per finding."""
+    """When each asset changed: one line per asset, one bar per finding.
+
+    Of a large fleet, only the assets with the strongest findings.
+    """
     if "findings" not in res.frames or "windows" not in res.frames:
         return []
     found, windows = _pdf(res.frames["findings"]), _pdf(res.frames["windows"])
     if windows.empty:
         return []
     asset_col = windows.columns[0]
-    assets = sorted(windows[asset_col].astype(str).unique(), reverse=True)
+    times = pd.to_datetime(windows["time"]).groupby(windows[asset_col].astype(str))
+    times = times.agg(["min", "max"])
+    assets = list(times.index)
+    if len(assets) > MAX_TIMELINES:
+        assets = list(dict.fromkeys(found[asset_col].astype(str)))[:MAX_TIMELINES]
+        if not assets:
+            return []
+    shown = "" if len(assets) == len(times) else f" on {len(assets)} of {len(times)} assets"
+    assets = sorted(assets, reverse=True)
     fig, ax = plt.subplots(figsize=(9, max(2.5, 1.0 * len(assets) + 1)))
     for y, asset in enumerate(assets):
-        times = pd.to_datetime(windows.loc[windows[asset_col].astype(str) == asset, "time"])
-        ax.hlines(y, times.min(), times.max(), color=stat_plots.AXIS, lw=1, zorder=0)
+        ax.hlines(y, *times.loc[asset], color=stat_plots.AXIS, lw=1, zorder=0)
         own = found[found[asset_col].astype(str) == asset].head(4).sort_values("start")
         for i, row in enumerate(own.itertuples()):
             start, end = pd.Timestamp(row.start), pd.Timestamp(row.end)
@@ -685,7 +698,10 @@ def _b_deviations(res: AnalysisResult) -> list[Figure]:
     ax.set_yticks(range(len(assets)), assets)
     ax.set_ylim(-0.6, len(assets) - 0.4)
     ax.set_xlabel("blue = higher than usual, red = lower; size of the shift in the feature's unit")
-    ax.set_title(f"When each asset changed ({len(found)} findings, the strongest shown)")
+    title = f"When each asset changed ({len(found)} findings, the strongest shown{shown})"
+    if not res.scalars.get("reliable", True):
+        title += "\nNot reliable: see the note of the result"
+    ax.set_title(title)
     fig.tight_layout()
     return [fig]
 

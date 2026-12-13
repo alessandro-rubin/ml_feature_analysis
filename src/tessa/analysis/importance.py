@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -16,18 +17,43 @@ from sklearn.inspection import permutation_importance
 from tessa.analysis.base import AnalysisContext, prepare_xy, seeded
 
 
+def _on_own_rows(measure, X: pd.DataFrame, y: np.ndarray, width: int) -> np.ndarray:
+    """``measure`` for features with gaps: each on the rows that have it.
+
+    ``measure(X, y)`` gives ``width`` numbers per feature. They are NaN for a feature
+    that fewer than two classes have at least twice.
+    """
+    out = np.full((width, X.shape[1]), np.nan)
+    for j, feature in enumerate(X.columns):
+        known = X[feature].notna().to_numpy()
+        counts = np.bincount(y[known], minlength=1)
+        known = known & np.isin(y, np.flatnonzero(counts >= 2))
+        if (counts >= 2).sum() >= 2:
+            out[:, j] = np.ravel(measure(X.loc[known, [feature]], y[known]))
+    return out
+
+
 @dataclass
 class FeatureImportance:
+    """Rank the features by several measures at once.
+
+    With missing values, the forest takes them as they are, and the tests of single
+    features use the rows that have the feature (``n_rows``). A feature that few rows
+    have therefore ranks lower: there is less evidence for it.
+    """
+
     name: str = "importance"
     requires: tuple[str, ...] = ()
+    nulls: str = "keep"
     rf_params: dict = field(
         default_factory=lambda: dict(n_estimators=300, max_depth=None, n_jobs=-1, random_state=None)
     )
     permutation_repeats: int = 10
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx)
+        prep = prepare_xy(ctx, nulls=self.nulls)
         X, y = prep.X, prep.y
+        gaps = bool(X.isna().any(axis=None))
 
         rf = RandomForestClassifier(**seeded(self.rf_params, ctx.cfg))
         rf.fit(X, y)
@@ -54,7 +80,7 @@ class FeatureImportance:
         # infinite F, which ranks first, as it should.
         with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore"):
             warnings.filterwarnings("ignore", message="Features .* are constant")
-            f_scores, f_pvals = f_classif(X, y)
+            f_scores, f_pvals = _on_own_rows(f_classif, X, y, 2) if gaps else f_classif(X, y)
             anova = pd.DataFrame(
                 {"anova_f": f_scores, "anova_p": f_pvals},
                 index=prep.feature_cols,
@@ -67,18 +93,18 @@ class FeatureImportance:
                     # returns an infinite H, which would rank the feature first.
                     stat, pval = np.nan, np.nan
                 else:
-                    groups = [X.loc[y == c, col].values for c in np.unique(y)]
-                    stat, pval = kruskal(*groups)
+                    groups = [X.loc[y == c, col].dropna().to_numpy() for c in np.unique(y)]
+                    groups = [g for g in groups if len(g)]
+                    stat, pval = kruskal(*groups) if len(groups) > 1 else (np.nan, np.nan)
                 kw_rows.append({"feature": col, "kw_stat": stat, "kw_p": pval})
             kw = pd.DataFrame(kw_rows).set_index("feature")
 
-        mi = pd.Series(
-            mutual_info_classif(X, y, random_state=ctx.cfg.random_state),
-            index=prep.feature_cols,
-            name="mutual_info",
-        )
+        mutual_info = partial(mutual_info_classif, random_state=ctx.cfg.random_state)
+        mi = _on_own_rows(mutual_info, X, y, 1)[0] if gaps else mutual_info(X, y)
+        mi = pd.Series(mi, index=prep.feature_cols, name="mutual_info")
 
-        results = pd.concat([mdi, perm_mean, perm_std, anova, kw, mi], axis=1)
+        n_rows = X.notna().sum().rename("n_rows")
+        results = pd.concat([mdi, perm_mean, perm_std, anova, kw, mi, n_rows], axis=1)
         # Rank-based aggregation: per-method ranks are scale-free, so one
         # feature with a huge unbounded F statistic cannot dominate the blend
         # the way min-max normalization lets it.
@@ -90,4 +116,9 @@ class FeatureImportance:
         results = results.sort_values("mean_rank", ascending=True)
         results.insert(0, "rank", range(1, len(results) + 1))
 
-        return {"table": results, "model": rf, "class_names": prep.class_names}
+        return {
+            "table": results,
+            "model": rf,
+            "class_names": prep.class_names,
+            **prep.report.as_result(),
+        }

@@ -35,7 +35,15 @@ __all__ = [
 
 # Protocol fields — real dataclass fields on some analyses, but mutating them
 # breaks the DAG runner, so they are never exposed as parameters.
-_PROTOCOL_FIELDS = frozenset({"name", "requires", "needs_labels", "needs_rows"})
+_PROTOCOL_FIELDS = frozenset({"name", "requires", "needs_labels", "needs_rows", "nulls"})
+
+# What `null_policy="auto"` means for an analysis, by its `nulls`.
+_MISSING_VALUES = {
+    "keep": "kept as they are: the model allows for gaps",
+    "by_feature": "each feature (or pair) is judged on the rows that have it",
+    "complete": "needs complete rows: drops the incomplete ones if they are few, and otherwise "
+    "first the features with the most gaps",
+}
 
 
 class UnknownAnalysis(KeyError):
@@ -61,7 +69,8 @@ _DESCRIPTIONS: dict[str, str] = {
     "importance_stability": "Bootstrap the importance ranking to get confidence intervals and "
     "Spearman agreement between methods — shows whether a top feature is stably top.",
     "separability": "The headline question: are the classes distinguishable at all? "
-    "Permutation-tested cross-validated balanced accuracy against chance, with a verdict.",
+    "Permutation-tested cross-validated balanced accuracy against chance and shortcuts, with a "
+    "verdict.",
     "anomaly": "Unsupervised ensemble (IsolationForest + LOF + robust Mahalanobis) with "
     "per-feature attribution. Works without labels.",
     "label_spreading": "Semi-supervised kNN label propagation from a few labelled rows to "
@@ -94,7 +103,7 @@ _RESULT_KEYS: dict[str, list[str]] = {
     "clustering": ["embedding", "k_values", "metrics"],
     "cluster_validation": ["summary"],
     "importance_stability": ["bootstrap_table", "method_agreement"],
-    "separability": ["summary"],
+    "separability": ["summary", "shortcuts"],
     "anomaly": ["scores", "top_contributors", "feature_contributions"],
     "label_spreading": ["table"],
     "pu_learning": ["table", "ranked_unlabeled"],
@@ -110,6 +119,8 @@ _CAVEATS: dict[str, str] = {
     "random-forest-only when lightgbm/xgboost are not installed.",
     "clustering": "UMAP needs the 'clustering' extra; without it the embedding is PCA only.",
     "pu_learning": "positive_label is required.",
+    "separability": "The verdict can be 'undecided': a shortcut does about as well as the "
+    "features, or there are too few assets to tell. `why` has the reason.",
     "changepoint": "Materialize with kind='tumbling' first. A series of fewer than 10 windows is "
     "not examined: see n_series_too_short before concluding that nothing changed.",
     "deviations": "Give it few, meaningful features, such as the mean of each residual: every "
@@ -205,6 +216,9 @@ def analysis_entry(name: str) -> dict[str, Any]:
         "name": name,
         "needs_labels": getattr(_cls(name), "needs_labels", "full"),
         "description": _DESCRIPTIONS.get(name, ""),
+        "missing_values": "skipped, channel by channel"
+        if getattr(_cls(name), "needs_rows", "any") == "over_time"
+        else _MISSING_VALUES[getattr(_cls(name), "nulls", "complete")],
         "parameters": [p.to_dict() for p in analysis_params(name)],
         "result_frames": _RESULT_KEYS.get(name, []),
     }

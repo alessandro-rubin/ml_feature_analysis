@@ -94,6 +94,7 @@ class DistributionAnalysis:
     Output:
         per_feature_class: long-form DataFrame, one row per (feature, class)
             with descriptive stats including shape (skew, kurtosis, MAD, IQR).
+            ``n`` counts the rows that have the feature.
         summary: one row per feature with k-group test statistics and
             multiple-testing-corrected p-values.
     """
@@ -101,10 +102,11 @@ class DistributionAnalysis:
     name: str = "distributions"
     requires: tuple[str, ...] = ()
     needs_rows: str = "independent"
+    nulls: str = "by_feature"
     quantiles: tuple[float, ...] = (0.05, 0.25, 0.5, 0.75, 0.95)
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx)
+        prep = prepare_xy(ctx, nulls=self.nulls)
         warn_if_events_repeat(ctx, "The p-values of DistributionAnalysis")
         X = prep.X
         y_str = np.array(prep.class_names)[prep.y]
@@ -114,7 +116,7 @@ class DistributionAnalysis:
         for feat in prep.feature_cols:
             groups: list[np.ndarray] = []
             for cls in prep.class_names:
-                v = X.loc[y_str == cls, feat].values
+                v = X.loc[y_str == cls, feat].dropna().to_numpy()
                 if len(v) == 0:
                     continue
                 groups.append(v)
@@ -166,4 +168,8 @@ class DistributionAnalysis:
         summary = summary.sort_values("kw_stat", ascending=False, na_position="last").reset_index(
             drop=True
         )
-        return {"per_feature_class": per_feature_class, "summary": summary}
+        return {
+            "per_feature_class": per_feature_class,
+            "summary": summary,
+            **prep.report.as_result(),
+        }

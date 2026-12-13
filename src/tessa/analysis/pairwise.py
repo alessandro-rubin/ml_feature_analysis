@@ -131,11 +131,15 @@ class PairwiseSeparability:
         ``pair_summary``: one row per pair from :func:`summarize_pairs`,
             computed before any ``top_n`` cut so its counts cover every
             feature.
+
+    A missing value only counts against its own feature: ``n_a`` and ``n_b`` are the
+    rows that have it.
     """
 
     name: str = "pairwise"
     requires: tuple[str, ...] = ()
     needs_rows: str = "independent"
+    nulls: str = "by_feature"
     pairs: list[tuple[str, str]] | None = None
     top_n: int | None = None
     bootstrap_n: int = 0
@@ -224,9 +228,9 @@ class PairwiseSeparability:
         return row
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx)
+        prep = prepare_xy(ctx, nulls=self.nulls)
         warn_if_events_repeat(ctx, "The p-values of PairwiseSeparability")
-        X = prep.X.values
+        X = prep.X.to_numpy(dtype=float)
         y_str = np.array(prep.class_names)[prep.y]
 
         classes = list(prep.class_names)
@@ -242,8 +246,9 @@ class PairwiseSeparability:
 
             rows = []
             for j, feat in enumerate(prep.feature_cols):
-                va = X[mask_a, j]
-                vb = X[mask_b, j]
+                known = ~np.isnan(X[:, j])
+                va = X[mask_a & known, j]
+                vb = X[mask_b & known, j]
                 rows.append(self._row_for_feature(feat, va, vb, rng))
 
             df = pd.DataFrame(rows)
@@ -275,4 +280,9 @@ class PairwiseSeparability:
         else:
             pairs_long = pd.DataFrame()
 
-        return {"pairs": results, "pairs_long": pairs_long, "pair_summary": pair_summary}
+        return {
+            "pairs": results,
+            "pairs_long": pairs_long,
+            "pair_summary": pair_summary,
+            **prep.report.as_result(),
+        }

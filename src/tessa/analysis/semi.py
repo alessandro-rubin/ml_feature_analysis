@@ -85,6 +85,7 @@ class LabelSpreadingAnalysis:
             "n_labeled": int(labeled.sum()),
             "n_unlabeled": int((~labeled).sum()),
             "model": model,
+            **prep.report.as_result(),
         }
 
 
@@ -93,6 +94,7 @@ class PULearningAnalysis:
     name: str = "pu_learning"
     requires: tuple[str, ...] = ()
     needs_labels: str = "partial"
+    nulls: str = "keep"
     positive_label: Any = None  # required: which target value means "positive"
     n_iterations: int = 30
     rf_params: dict = field(
@@ -102,7 +104,7 @@ class PULearningAnalysis:
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
         if self.positive_label is None:
             raise ValueError("PULearningAnalysis requires positive_label=...")
-        prep = prepare_xy(ctx, ignore_target=True)
+        prep = prepare_xy(ctx, ignore_target=True, nulls=self.nulls)
         y_sparse = _sparse_labels(ctx, prep)
         pos_mask = (y_sparse == self.positive_label).to_numpy()
         unl_mask = ~pos_mask
@@ -161,4 +163,5 @@ class PULearningAnalysis:
             "n_positive": n_pos,
             "n_unlabeled": int(unl_mask.sum()),
             "n_iterations": self.n_iterations,
+            **prep.report.as_result(),
         }

@@ -170,6 +170,7 @@ class ClusterAnalysis:
             # serializable flattening of reductions+labels (dicts the store
             # drops) so the dashboard can plot scatter / heatmap from disk.
             "embedding": self._embedding_frame(reductions, all_labels, y, prep.class_names),
+            **prep.report.as_result(),
         }
         if y is not None:
             # encoded true labels aligned row-for-row with every array in

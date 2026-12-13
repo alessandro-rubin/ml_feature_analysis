@@ -6,7 +6,7 @@ import numpy as np
 import polars as pl
 import pytest
 
-from tessa.analysis import AnalysisContext, SeparabilityTest, holdout_test
+from tessa.analysis import AnalysisContext, NullPolicy, SeparabilityTest, holdout_test
 from tessa.config import Config
 
 
@@ -58,14 +58,17 @@ def test_windows_of_one_event_count_as_one_observation():
     assert out["verdict"] == "not confirmed"
 
 
-def test_rows_that_cannot_be_scored_are_counted():
+@pytest.mark.parametrize("policy, skipped", [("auto", 1), ("drop_rows", 3)])
+def test_rows_that_cannot_be_scored_are_counted(policy, skipped):
     holdout = _frame(["A3"], seed=1)
     nulls = holdout.with_columns(
         level=pl.when(pl.int_range(pl.len()) < 2).then(None).otherwise("level")
     )
     unseen_class = holdout.head(1).with_columns(pl.lit("other").alias("class"))
-    out = holdout_test(_ctx(_frame(["A1", "A2"])), pl.concat([nulls, unseen_class]))
-    assert out["n_rows_skipped"] == 3 and out["n_events_scored"] == 10
+    ctx = _ctx(_frame(["A1", "A2"]))
+    ctx.null_policy = NullPolicy(policy)
+    out = holdout_test(ctx, pl.concat([nulls, unseen_class]))
+    assert out["n_rows_skipped"] == skipped and out["n_events_scored"] == 13 - skipped
 
 
 def test_unusable_holdouts_are_refused():

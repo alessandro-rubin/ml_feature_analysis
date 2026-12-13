@@ -142,7 +142,8 @@ class ClusterValidation:
         cached = ctx.results.get("clustering") if hasattr(ctx, "results") else None
         if cached and "labels" in cached:
             for name, lab in cached["labels"].items():
-                if name.startswith("KMeans"):
+                # Of the same rows: the two can have been run with different null policies.
+                if name.startswith("KMeans") and len(lab) == len(X):
                     return np.asarray(lab)
         seed = ctx.cfg.random_state
         k = max(n_classes, 2) if n_classes else ClusterAnalysis()._best_k(X, seed)[0]
@@ -194,4 +195,5 @@ class ClusterValidation:
             "labels_used": labels,
             "ari_null": ari_null,
             "v_measure_null": v_null,
+            **prep.report.as_result(),
         }

@@ -158,14 +158,14 @@ def test_cv_classifier_oof_covers_every_row_once():
 # ── separability ─────────────────────────────────────────────────────────────
 
 
-def test_separability_uses_grouped_folds_and_a_global_null():
+def test_separability_uses_grouped_folds_and_moves_labels_between_assets():
     ctx = _ctx(_asset_confounded_frame())
-    res = SeparabilityTest(n_splits=4, n_permutations=15).run(ctx)
+    res = SeparabilityTest(n_splits=4, n_permutations=30).run(ctx)
     s = res["summary"].iloc[0]
 
     assert res["cv_grouped"] is True
     assert s["cv_scheme"] == "stratified_group_kfold"
-    assert s["permutation_null"] == "global"
+    assert s["permutation_null"] == "between_assets"
     assert 0.0 < s["perm_p_value"] <= 1.0
     # asset-confounded features must not look separable across unseen assets
     assert s["verdict"] == "not separable"
@@ -176,7 +176,7 @@ def test_separability_within_asset_null_falls_back_when_degenerate():
     ctx = _ctx(_asset_confounded_frame())
     with pytest.warns(UserWarning, match="within-asset shuffling"):
         res = SeparabilityTest(n_splits=4, n_permutations=10, permute_within_assets=True).run(ctx)
-    assert res["summary"].iloc[0]["permutation_null"] == "global"
+    assert res["summary"].iloc[0]["permutation_null"] == "between_assets"
 
 
 def test_separability_detects_a_real_signal_under_grouping():

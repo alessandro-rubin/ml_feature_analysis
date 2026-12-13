@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Literal, Protocol
+from typing import Any, Callable, Iterable, Literal, Protocol, get_args
 
 import numpy as np
 import pandas as pd
@@ -13,6 +13,9 @@ from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.preprocessing import LabelEncoder
 
 from tessa.config import Config
+
+# Fewer rows than this in which two features both have a value say nothing about the pair.
+MIN_SHARED_ROWS = 10
 
 LabelFilter = dict[str, list] | Callable[[pl.DataFrame], pl.DataFrame] | None
 
@@ -98,61 +101,125 @@ def seeded(params: dict, cfg: Config) -> dict:
     return out
 
 
+NullKind = Literal["auto", "keep", "drop_rows", "drop_features", "largest_block", "impute_median"]
+
+
 @dataclass(frozen=True)
 class NullPolicy:
-    """How :func:`prepare_xy` handles nulls in the feature matrix.
+    """What :func:`prepare_xy` does about missing values in the feature matrix.
 
     kind:
-      - ``"drop_rows"`` — drop any row with a null feature (legacy
-        behaviour, now reported and warned about).
-      - ``"drop_features"`` — drop features whose null fraction exceeds
-        ``max_feature_null_frac``, then drop remaining null rows.
-      - ``"impute_median"`` — drop all-null features, fill remaining
-        nulls with the per-feature median.
+      - ``"auto"`` (default) — what suits the analysis and the data. A gap stays a gap
+        where the analysis can live with it: random forests and boosting take it as it
+        is, and an analysis of one feature at a time uses the rows that have the
+        feature. An analysis that needs complete rows drops the incomplete ones as long
+        as they are few (``warn_row_drop_frac``), and takes the ``"largest_block"``
+        otherwise.
+      - ``"keep"`` — leave gaps as they are; an error for analyses that cannot.
+      - ``"drop_rows"`` — drop every row with a missing feature. When machines have
+        different sensors, that can be all of them.
+      - ``"drop_features"`` — drop features whose missing fraction exceeds
+        ``max_feature_null_frac``, then the rows that still have a gap.
+      - ``"largest_block"`` — drop the features with the most gaps, as many as leave
+        the largest complete table (rows times features), then the rows with a gap.
+      - ``"impute_median"`` — fill gaps with the median of the feature. The only kind
+        that makes up values.
 
-    Under every kind, feature columns that are null on *every* row are
-    dropped first (with a :class:`UserWarning`): they carry no information,
-    and under ``"drop_rows"`` a single one would otherwise discard every row.
-
-    Rows with a null *target* are always dropped (and counted).
+    Under every kind, features that are missing on *every* row are dropped first (with a
+    :class:`UserWarning`), and so are rows without a *target*. What was done is in the
+    :class:`PreparationReport`, and under ``missing_values`` in every result.
     """
 
-    kind: Literal["drop_rows", "drop_features", "impute_median"] = "drop_rows"
+    kind: NullKind = "auto"
     max_feature_null_frac: float = 0.5
     warn_row_drop_frac: float = 0.2
+
+    def __post_init__(self) -> None:
+        if self.kind not in get_args(NullKind):
+            raise ValueError(f"Unknown null policy {self.kind!r}; one of {get_args(NullKind)}.")
+
+    @classmethod
+    def of(cls, policy: "NullPolicy | str | None") -> "NullPolicy":
+        """A policy from its ``kind`` alone, or as it is."""
+        if isinstance(policy, NullPolicy):
+            return policy
+        return cls() if policy is None else cls(policy)
 
 
 @dataclass(frozen=True)
 class PreparationReport:
-    """What :func:`prepare_xy` did to the data — never silent."""
+    """What :func:`prepare_xy` did to the data — never silent.
+
+    ``strategy`` is what was done in the end: a ``kind`` of :class:`NullPolicy`,
+    ``"by_feature"`` for gaps kept by an analysis of one feature at a time, or ``"none"``
+    when nothing was missing.
+    """
 
     policy: NullPolicy
+    strategy: str
     n_rows_in: int
     n_rows_out: int
     n_rows_dropped_null_target: int
     n_rows_dropped_null_features: int
+    n_features_in: int
     dropped_features: dict[str, float]  # name -> null fraction
     imputed_features: dict[str, float]  # name -> null fraction imputed
     feature_null_fracs: dict[str, float]  # offenders only (frac > 0)
+    assets_left_out: tuple[str, ...] = ()  # not one row of these is left
 
     def summary(self) -> str:
-        lines = [
-            f"prepare_xy [{self.policy.kind}]: "
-            f"{self.n_rows_in} rows in -> {self.n_rows_out} out "
-            f"({self.n_rows_dropped_null_target} null-target, "
-            f"{self.n_rows_dropped_null_features} null-feature rows dropped)"
-        ]
+        """One sentence: what was missing, and what was done about it."""
+        rows = self.n_rows_in - self.n_rows_dropped_null_target
+        gaps = len(self.feature_null_fracs)
+        empty = sum(f >= 1 for f in self.dropped_features.values())
+        sparse = _count(len(self.dropped_features) - empty, "feature")
+        gaps_left = f"{gaps - empty} of {_count(self.n_features_in, 'feature')} with gaps"
+        rows_lost = f"{self.n_rows_dropped_null_features} of {_count(rows, 'row')} left out"
+        said = {
+            "none": "none",
+            "keep": f"kept as they are, the model allows for them; {gaps_left}",
+            "by_feature": f"each feature judged on the rows that have it; {gaps_left}",
+            "drop_rows": f"{rows_lost}, those with a gap",
+            "drop_features": f"{sparse} with many gaps left out, then {rows_lost}",
+            "largest_block": f"{sparse} with the most gaps left out, as incomplete rows "
+            f"alone would cost too many; then {rows_lost}",
+            "impute_median": "filled with the median in "
+            + _count(len(self.imputed_features), "feature"),
+        }[self.strategy]
+        if empty:
+            said += f"; {_count(empty, 'feature')} without any value left out"
+        if self.n_rows_dropped_null_target:
+            said += f"; {_count(self.n_rows_dropped_null_target, 'row')} without a label left out"
+        if self.assets_left_out:
+            said += (
+                f"; nothing left of {_shortened(self.assets_left_out)}: use channels that all "
+                "assets have to keep them"
+            )
+        return said
+
+    def as_result(self) -> dict[str, Any]:
+        """The entries that every analysis adds to its result."""
+        out: dict[str, Any] = {
+            "missing_values": self.summary(),
+            "missing_strategy": self.strategy,
+            "n_rows_used": self.n_rows_out,
+            "n_rows_dropped": self.n_rows_in - self.n_rows_out,
+        }
         if self.dropped_features:
-            lines.append(
-                "dropped features: "
-                + ", ".join(f"{k} ({v:.0%} null)" for k, v in self.dropped_features.items())
-            )
-        if self.imputed_features:
-            lines.append(
-                "imputed features: "
-                + ", ".join(f"{k} ({v:.0%} null)" for k, v in self.imputed_features.items())
-            )
-        return "\n".join(lines)
+            out["features_left_out"] = list(self.dropped_features)
+        if self.assets_left_out:
+            out["assets_left_out"] = list(self.assets_left_out)
+        return out
+
+
+def _count(n: int, what: str) -> str:
+    return f"{n} {what}" + ("" if n == 1 else "s")
+
+
+def _shortened(names: Iterable[str], most: int = 5) -> str:
+    names = list(names)
+    more = f" and {len(names) - most} more" if len(names) > most else ""
+    return ", ".join(names[:most]) + more
 
 
 @dataclass
@@ -167,7 +234,7 @@ class AnalysisContext:
     `stratify_by` is consumed by the Stratified wrapper, not by base analyses.
     `results` accumulates outputs keyed by analysis name, and `skipped` the reason why an
     analysis was not run.
-    `null_policy` governs null handling at the sklearn boundary.
+    `null_policy` governs what is done about missing values in the features.
     `label_cols` are label-metadata columns (e.g. the ``label_cols`` of the
     :class:`~tessa.dataset.EventFrames` the table was built from): kept in
     `df` for filtering and stratifying, but never used as features, whatever
@@ -224,21 +291,30 @@ def prepare_xy(
     drop_cols: tuple[str, ...] = (),
     policy: NullPolicy | None = None,
     ignore_target: bool = False,
+    nulls: str = "complete",
 ) -> PreparedXY:
-    """Filter, handle nulls per policy, split into numeric X and encoded y.
+    """Filter, see to missing values, split into numeric X and encoded y.
 
     With ``ctx.target_col is None`` (or ``ignore_target=True``) no label is
     required: ``y``/``encoder`` come back ``None``, no rows are dropped for
     null targets, and the target column (if present) is still excluded
     from the features.
 
-    Results are cached on the context (keyed by ``drop_cols``, policy and
-    target handling) so chained analyses share one preparation instead of
+    ``nulls`` says what the caller can work with (see :attr:`Analysis.nulls`): with
+    ``"keep"`` and ``"by_feature"``, ``X`` can hold NaN unless the policy rules it out.
+
+    Results are cached on the context (keyed by ``drop_cols``, policy, target
+    handling and ``nulls``) so chained analyses share one preparation instead of
     redoing the polars -> pandas conversion and null handling each time.
+
+    Raises
+    ------
+    ValueError
+        If no row is left, or the policy keeps gaps that the caller cannot work with.
     """
     pol = policy or ctx.null_policy
     use_target = ctx.target_col is not None and not ignore_target
-    cache_key = (tuple(sorted(drop_cols)), pol, use_target)
+    cache_key = (tuple(sorted(drop_cols)), pol, use_target, nulls)
     cached = ctx._xy_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -288,44 +364,58 @@ def prepare_xy(
         X = X.drop(columns=list(all_null))
     dropped_features.update(all_null)
 
-    if pol.kind == "drop_features":
-        too_sparse = {
-            c: f
-            for c, f in offenders.items()
-            if c not in all_null and f > pol.max_feature_null_frac
-        }
-        X = X.drop(columns=list(too_sparse))
-        dropped_features.update(too_sparse)
-    elif pol.kind == "impute_median":
-        to_impute = {c: f for c, f in offenders.items() if c not in dropped_features}
-        if to_impute:
-            X = X.fillna(X.median(numeric_only=True))
-            imputed_features = to_impute
+    gaps = X.isna()
+    strategy = _strategy(pol, nulls, gaps)
+    if strategy == "drop_features":
+        too_sparse = [c for c in X.columns if offenders.get(c, 0) > pol.max_feature_null_frac]
+    elif strategy == "largest_block":
+        too_sparse = _outside_largest_block(gaps)
+        strategy = "largest_block" if too_sparse else "drop_rows"
+    else:
+        too_sparse = []
+    X = X.drop(columns=too_sparse)
+    dropped_features.update({c: offenders[c] for c in too_sparse})
+    if strategy == "impute_median":
+        imputed_features = {c: f for c, f in offenders.items() if c not in dropped_features}
+        X = X.fillna(X.median(numeric_only=True))
 
-    row_mask = X.notna().all(axis=1)
+    if strategy in ("keep", "by_feature"):
+        # A row without a single value says nothing.
+        row_mask = X.notna().any(axis=1) if X.shape[1] else pd.Series(True, index=X.index)
+    else:
+        row_mask = X.notna().all(axis=1)
     n_null_rows = int((~row_mask).sum())
     X = X[row_mask]
     row_index = X.index.to_numpy()
     X = X.reset_index(drop=True)
     if y_raw is not None:
         y_raw = y_raw[row_mask].reset_index(drop=True)
+    assets_left_out: tuple[str, ...] = ()
     if ids is not None:
+        if (col := asset_column(ids.columns, ctx.cfg)) is not None and n_null_rows:
+            gone = set(ids[col].dropna()) - set(ids.loc[row_mask, col].dropna())
+            assets_left_out = tuple(sorted(map(str, gone)))
         ids = ids[row_mask].reset_index(drop=True)
 
     report = PreparationReport(
         policy=pol,
+        strategy=strategy,
         n_rows_in=n_in,
         n_rows_out=len(X),
         n_rows_dropped_null_target=n_null_target,
         n_rows_dropped_null_features=n_null_rows,
+        n_features_in=len(feature_cols),
         dropped_features=dropped_features,
         imputed_features=imputed_features,
         feature_null_fracs=offenders,
+        assets_left_out=assets_left_out,
     )
-    if n_in > 0 and (n_in - len(X)) / n_in > pol.warn_row_drop_frac:
+    if not len(X):
+        raise ValueError(_nothing_left(report, ctx, gaps))
+    if (n_in - len(X)) / n_in > pol.warn_row_drop_frac or too_sparse:
         warnings.warn(
-            f"prepare_xy dropped {n_in - len(X)}/{n_in} rows "
-            f"({(n_in - len(X)) / n_in:.0%}). {report.summary()}",
+            f"prepare_xy dropped {n_in - len(X)}/{n_in} rows and {len(dropped_features)} of "
+            f"{len(feature_cols)} features. Missing values: {report.summary()}.",
             stacklevel=2,
         )
 
@@ -349,6 +439,57 @@ def prepare_xy(
     )
     ctx._xy_cache[cache_key] = prep
     return prep
+
+
+def _strategy(pol: NullPolicy, nulls: str, gaps: pd.DataFrame) -> str:
+    """What to do about ``gaps`` for a caller that can work with ``nulls``."""
+    incomplete = gaps.any(axis=1).mean() if len(gaps) else 0.0
+    if not incomplete > 0:
+        return "none"
+    if pol.kind == "keep" and nulls == "complete":
+        raise ValueError(
+            f"This analysis needs complete rows, and {incomplete:.0%} of them have a missing "
+            "value, which the null policy 'keep' leaves in. Use 'auto' or another policy."
+        )
+    if pol.kind == "keep" or (pol.kind == "auto" and nulls != "complete"):
+        return nulls
+    if pol.kind != "auto":
+        return pol.kind
+    return "drop_rows" if incomplete <= pol.warn_row_drop_frac else "largest_block"
+
+
+def _outside_largest_block(gaps: pd.DataFrame) -> list[str]:
+    """The features to leave out for the largest table (rows x features) without gaps.
+
+    Features go in the order of how much they miss, which is simple to tell and, with
+    several features per sensor, takes a whole sensor out at a time.
+    """
+    order = gaps.mean().sort_values(ascending=False, kind="stable")
+    order = list(order[order > 0].index)
+    missing = gaps.sum(axis=1).to_numpy()
+    best, cut = int((missing == 0).sum()) * gaps.shape[1], 0
+    for i, feature in enumerate(order, start=1):
+        missing = missing - gaps[feature].to_numpy()
+        size = int((missing == 0).sum()) * (gaps.shape[1] - i)
+        if size >= best and size > 0:
+            best, cut = size, i
+    return order[:cut]
+
+
+def _nothing_left(report: PreparationReport, ctx: AnalysisContext, gaps: pd.DataFrame) -> str:
+    """Why there is no row to analyse, and what would help."""
+    if not report.n_rows_in:
+        return "There are no rows to analyse" + (
+            ": label_filter leaves none." if ctx.label_filter is not None else "."
+        )
+    if report.n_rows_dropped_null_target == report.n_rows_in:
+        return f"No row has a value in {ctx.target_col!r}."
+    worst = gaps.mean().sort_values(ascending=False)
+    worst = _shortened(f"{c} ({f:.0%} missing)" for c, f in worst[worst > 0].items())
+    return (
+        f"No row is left: each of the {len(gaps)} rows misses a value in some feature, most "
+        f"often in {worst}. The null policy was {report.policy.kind!r}; 'auto' keeps more."
+    )
 
 
 def asset_groups(prep: PreparedXY, ctx: AnalysisContext) -> np.ndarray | None:
@@ -399,6 +540,13 @@ def rows_over_time(
         skip = {ctx.target_col, rows.time, *id_cols_for(ctx.cfg), *ctx.label_cols}
         channels = [c for c in df.select_dtypes(include="number").columns if c not in skip]
     return df, rows, channels
+
+
+def gaps_over_time(df: pd.DataFrame, channels: list[str]) -> dict[str, str]:
+    """The ``missing_values`` entry of an analysis that skips gaps channel by channel."""
+    gaps = int(df[channels].isna().any().sum())
+    said = f"skipped, channel by channel; {gaps} of {len(channels)} channels have gaps"
+    return {"missing_values": said if gaps else "none"}
 
 
 @dataclass(frozen=True)
@@ -507,6 +655,10 @@ class Analysis(Protocol):
     # "independent" — p-values or intervals count rows: one row per event, or it warns,
     # "over_time"   — follows channels over time: windows, or events at regular times.
     needs_rows: str
+    # "complete"   — needs rows without a missing value (default),
+    # "keep"       — its model takes missing values as they are,
+    # "by_feature" — looks at one feature (or pair) at a time, on the rows that have it.
+    nulls: str
 
     def run(self, ctx: AnalysisContext) -> Any: ...
 

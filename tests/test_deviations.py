@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import datetime, timedelta
 
 import matplotlib.pyplot as plt
@@ -10,7 +11,7 @@ import polars as pl
 import pytest
 
 from tessa import Config, Dataset, Run
-from tessa.analysis.deviations import _stretches, unusual
+from tessa.analysis.deviations import _median_of_others, _stretches, unusual
 from tessa.dataset import build, regular_windows
 from tessa.dataset.regular import suggest_window
 from tessa.features import FeatureRegistry, make_residual, to_period
@@ -237,6 +238,8 @@ def test_one_asset_astray_does_not_make_the_others_look_unusual():
     table = table.with_columns(f1=pl.col("f1") + pl.when(changed).then(30.0).otherwise(0.0))
     found = Run(table).deviations().frames["findings"]
     assert set(found["asset_id"]) == {"A0"}
+    # One asset that changed for a third of the time is no reason to doubt the result.
+    assert Run(table).deviations().scalars["reliable"]
 
 
 def test_a_change_in_several_features_is_one_finding():
@@ -248,6 +251,49 @@ def test_a_change_in_several_features_is_one_finding():
         table = table.with_columns(pl.col(name) + pl.when(changed).then(12.0).otherwise(0.0))
     found = Run(table).deviations().frames["findings"]
     assert len(found) == 1 and found["n_features"].iloc[0] == 2
+
+
+@pytest.mark.parametrize("assets", [1, 2, 5, 6, 40])
+def test_the_median_of_the_others_is_read_off_the_sorted_row(assets):
+    """Leaving out one asset at a time took a thousand times longer for a thousand assets."""
+    rng = np.random.default_rng(assets)
+    table = rng.normal(size=(30, assets)).round(1)  # with ties
+    table[rng.random(table.shape) < 0.3] = np.nan
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        one_by_one = [np.nanmedian(np.delete(table, i, axis=1), axis=1) for i in range(assets)]
+    assert np.allclose(_median_of_others(table), np.stack(one_by_one, axis=1), equal_nan=True)
+
+
+def test_a_large_fleet_gets_a_chart_of_the_assets_that_changed():
+    table = _fleet_table(0, assets=60, windows=40, memory=0.0, features=2)
+    changed = (pl.col("asset_id") == "A7") & (pl.col("event_start") > START + timedelta(weeks=30))
+    run = Run(table.with_columns(f1=pl.col("f1") + pl.when(changed).then(30.0).otherwise(0.0)))
+    run.deviations()
+    ((title, fig),) = figures_for_run(run.ctx.results)["deviations"]
+    assert "A7" in [t.get_text() for t in fig.axes[0].get_yticklabels()] and "of 60 assets" in title
+    plt.close("all")
+
+
+def test_assets_without_one_usual_state_are_called_out():
+    """Wells recorded now and then, at another level each time: a quarter of it was "unusual"."""
+    rng = np.random.default_rng(0)
+    table = _fleet_table(0, windows=60).sort("asset_id", "event_start")
+    level = np.repeat(rng.choice([0.0, 0.0, 0.0, 40.0], 5 * 6), 10)
+    table = table.with_columns(f0=pl.col("f0") + level)
+    with pytest.warns(UserWarning, match="too often for changes"):
+        said = Run(table).deviations().scalars
+    assert not said["reliable"] and said["typical_share_unusual"] > 0.1
+    assert said["note"].startswith("the typical asset is unusual in")
+
+
+def test_windows_that_could_not_be_judged_are_called_out():
+    table = _fleet_table(0, windows=60).with_columns(i=pl.int_range(60).over("asset_id"))
+    own_turn = pl.col("i") // 10 == pl.col("asset_id").str.slice(1).cast(pl.Int64) + 1
+    table = table.filter(own_turn | (pl.col("i") < 8)).drop("i")
+    with pytest.warns(UserWarning, match="min_assets=6 compares each asset with itself"):
+        said = Run(table).deviations().scalars
+    assert not said["reliable"] and said["n_windows_without_peers"] > said["n_windows"]
 
 
 def test_few_assets_are_compared_with_themselves_only():

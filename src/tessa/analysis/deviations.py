@@ -14,6 +14,11 @@ the one before, which smooth signals never are.
 A finding says that an asset behaved differently, not that it was faulty: a replaced
 sensor or a new setting shows up in the same way. And a change that lasts for most of
 the recording becomes the asset's usual state.
+
+All of this takes for granted that an asset has one usual state. It has not when the
+features still follow load and season, or when it is recorded now and then under other
+conditions each time. Then many windows are unusual on most assets, with or without a
+fault. The result says so (``reliable``), and its findings are no changes to report.
 """
 
 from __future__ import annotations
@@ -28,12 +33,14 @@ import pandas as pd
 from scipy.stats import norm
 from scipy.stats import t as student
 
-from tessa.analysis.base import AnalysisContext, rows_over_time
+from tessa.analysis.base import AnalysisContext, gaps_over_time, rows_over_time
 
 __all__ = ["Deviations", "unusual"]
 
 # Fewer windows than this do not show what is usual for an asset.
 MIN_WINDOWS = 8
+# With more than this share of a typical asset's windows unusual, "usual" means little.
+MANY_UNUSUAL = 0.1
 _MAD_TO_SD = 1.4826
 
 
@@ -53,12 +60,28 @@ def unusual(
         level = _levels(table)
         table = table - level
         fit = table if leave_out is None else np.where(leave_out, np.nan, table)
-        others = np.stack(
-            [np.nanmedian(np.delete(fit, i, axis=1), axis=1) for i in range(table.shape[1])],
-            axis=1,
-        )
-        table = table - others
+        table = table - _median_of_others(fit)
     return table - np.nanmedian(table, axis=0, keepdims=True)
+
+
+def _median_of_others(table: np.ndarray) -> np.ndarray:
+    """For every value, the median of its row without the value itself.
+
+    Read off the sorted row, so that it takes no longer for a thousand assets than
+    sorting them.
+    """
+    order = np.argsort(table, axis=1)  # missing values come last
+    ordered = np.take_along_axis(table, order, axis=1)
+    rank = np.empty_like(order)
+    np.put_along_axis(rank, order, np.arange(table.shape[1])[None, :], axis=1)
+    known = np.isfinite(table)
+    left = known.sum(axis=1, keepdims=True) - known
+    middle = []
+    for at in ((left - 1) // 2, left // 2):
+        at = np.maximum(at, 0)
+        at = at + (known & (at >= rank))  # step over the value itself
+        middle.append(np.take_along_axis(ordered, np.minimum(at, table.shape[1] - 1), axis=1))
+    return np.where(left > 0, (middle[0] + middle[1]) / 2, np.nan)
 
 
 def _furthest(z: np.ndarray, limit: float) -> np.ndarray:
@@ -142,7 +165,8 @@ class Deviations:
     The result holds ``findings`` (one per asset and period, the strongest first, with
     ``shift`` in the feature's own unit and ``peak_event`` the most unusual window),
     ``stretches`` (the same per feature) and ``windows`` (the most unusual feature of
-    every window).
+    every window). ``reliable`` is false, and ``note`` says why, when too many windows are
+    unusual for "usual" to mean something, or when most windows could not be judged.
     """
 
     name: str = "deviations"
@@ -196,14 +220,15 @@ class Deviations:
 
         step = pd.Series(times).diff().median()
         events = (
-            df.set_index([asset_col, rows.time])[rows.event]
+            df.set_index([asset_col, rows.time])[rows.event].sort_index()
             if rows.event and rows.independent
             else None
         )
         found = []
+        recorded = judged.notna().to_numpy()
         for feature, z in scores.items():
-            for i, asset in enumerate(assets):
-                here = np.flatnonzero(judged[asset].notna().to_numpy())
+            for i in np.flatnonzero((np.abs(np.nan_to_num(z)) > limit).any(axis=0)):
+                asset, here = assets[i], np.flatnonzero(recorded[:, i])
                 for first, last in _stretches(z[here, i], limit):
                     span = here[first : last + 1]
                     size = z[span, i]
@@ -225,6 +250,15 @@ class Deviations:
                             "strength": float(abs(np.nanmean(size)) * np.sqrt(len(span))),
                         }
                     )
+        by_window = _by_window(scores, judged, asset_col, limit)
+        flagged = (by_window["n_unusual"] > 0).groupby(by_window[asset_col]).mean()
+        # Of the typical asset: a fault on one of them can well fill half its recording.
+        unusual_share = float(flagged.median()) if len(flagged) else 0.0
+        n_alone = int(windows.loc[alone].notna().to_numpy().sum()) if peers else 0
+        doubts = _doubts(unusual_share, n_windows, n_alone, windows.shape[1])
+        for doubt in doubts:
+            warnings.warn(f"deviations: {doubt}.", stacklevel=2)
+
         columns = [asset_col, "start", "end", "n_windows", "feature", "shift", "mean_z", "peak_z"]
         columns += ["lasts_to_the_end", "peak_event", "strength"]
         stretches = pd.DataFrame(found, columns=columns).sort_values("strength", ascending=False)
@@ -232,20 +266,42 @@ class Deviations:
         return {
             "findings": _join(stretches, asset_col),
             "stretches": stretches,
-            "windows": _by_window(scores, judged, asset_col, limit),
+            "windows": by_window,
             "threshold": limit,
             "compared_with": "itself and the other assets at the same time"
             if peers
             else "itself only: season and weather are not taken out",
             "n_assets": len(assets),
             "n_windows": n_windows,
-            "n_windows_without_peers": int(windows.loc[alone].notna().to_numpy().sum())
-            if peers
-            else 0,
+            "n_windows_without_peers": n_alone,
+            "typical_share_unusual": unusual_share,
+            "reliable": not doubts,
             "n_features": len(scores),
             "n_features_constant": flat,
-            "note": "a finding is a change in behaviour, not necessarily a fault",
+            **gaps_over_time(df, features),
+            "note": "; ".join(
+                [*doubts, "a finding is a change in behaviour, not necessarily a fault"]
+            ),
         }
+
+
+def _doubts(unusual_share: float, n_windows: int, n_alone: int, n_assets: int) -> list[str]:
+    """Why the findings may not mean what they say."""
+    doubts = []
+    if unusual_share > MANY_UNUSUAL:
+        doubts.append(
+            f"the typical asset is unusual in {unusual_share:.0%} of its windows, too often for "
+            "changes: either the features still follow load or season, which make_residual "
+            "takes out, or the recordings were made under different conditions. Do not report "
+            "these findings as changes"
+        )
+    if n_alone > n_windows:
+        doubts.append(
+            f"only {n_windows} of {n_windows + n_alone} windows were judged, as the assets are "
+            f"seldom recorded at the same time. min_assets={n_assets + 1} compares each asset "
+            "with itself only"
+        )
+    return doubts
 
 
 def _join(stretches: pd.DataFrame, asset_col: str) -> pd.DataFrame:
@@ -254,25 +310,24 @@ def _join(stretches: pd.DataFrame, asset_col: str) -> pd.DataFrame:
     A change usually shows in several features at once. A weaker stretch belongs to a
     stronger one on the same asset when they share at least half of the shorter one.
     """
-    rows, taken = [], set()
-    for i, lead in stretches.iterrows():
-        if i in taken:
-            continue
-        taken.add(i)
-        also = []
-        for j, other in stretches.iloc[i + 1 :].iterrows():
-            if j in taken or other[asset_col] != lead[asset_col]:
+    rows = {}
+    for _, own in stretches.groupby(asset_col, sort=False):
+        start, end = own["start"].to_numpy(), own["end"].to_numpy()
+        feature, free = own["feature"].to_numpy(), np.ones(len(own), dtype=bool)
+        for i in range(len(own)):  # the strongest first
+            if not free[i]:
                 continue
-            shared = min(lead["end"], other["end"]) - max(lead["start"], other["start"])
-            shorter = min(lead["end"] - lead["start"], other["end"] - other["start"])
-            if shared >= shorter / 2:
-                taken.add(j)
-                also.append(other["feature"])
-        also = list(dict.fromkeys(f for f in also if f != lead["feature"]))
-        row = lead.drop("strength").to_dict()
-        rows.append(row | {"n_features": 1 + len(also), "also_in": ", ".join(also[:8])})
+            shared = np.minimum(end, end[i]) - np.maximum(start, start[i])
+            shorter = np.minimum(end - start, end[i] - start[i])
+            same = free & (shared >= shorter / 2) & (np.arange(len(own)) >= i)
+            free &= ~same
+            also = list(dict.fromkeys(f for f in feature[same] if f != feature[i]))
+            rows[own.index[i]] = own.iloc[i].drop("strength").to_dict() | {
+                "n_features": 1 + len(also),
+                "also_in": ", ".join(also[:8]),
+            }
     columns = [c for c in stretches.columns if c != "strength"] + ["n_features", "also_in"]
-    return pd.DataFrame(rows, columns=columns)
+    return pd.DataFrame([rows[i] for i in sorted(rows)], columns=columns)
 
 
 def _by_window(

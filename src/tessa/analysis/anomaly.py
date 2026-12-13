@@ -80,16 +80,8 @@ class AnomalyDetection:
     def _baseline_mask(self, ctx: AnalysisContext, prep) -> np.ndarray:
         if self.baseline_filter is None:
             return np.ones(len(prep.X), dtype=bool)
-        # the filter columns live on the full frame; rebuild them aligned to X
-        df = ctx.filtered().to_pandas()
-        aligned = df.loc[prep.X.index] if len(df) == len(prep.X) else None
-        if aligned is None:
-            # prepare_xy reset the index after row drops; refilter via ids
-            raise ValueError(
-                "baseline_filter requires the filter columns to survive "
-                "preparation; ensure no rows are dropped or filter via "
-                "ctx.label_filter instead."
-            )
+        # The filter columns live on the full frame, which can have more rows than X.
+        aligned = ctx.filtered().to_pandas().iloc[prep.row_index]
         mask = np.ones(len(aligned), dtype=bool)
         for col, allowed in self.baseline_filter.items():
             mask &= aligned[col].isin(allowed).to_numpy()
@@ -163,4 +155,5 @@ class AnomalyDetection:
             "baseline_mask": base_mask,
             "models": models,
             "preparation": prep.report,
+            **prep.report.as_result(),
         }

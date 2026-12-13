@@ -96,6 +96,7 @@ def test_build_records_label_columns(fake_data: Config):
         "event_id",
         "asset_id",
         "event_start",
+        "event_end",
         "class",
         "severity",
         "replacement_type",

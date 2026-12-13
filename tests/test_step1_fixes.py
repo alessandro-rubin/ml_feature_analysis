@@ -130,7 +130,7 @@ def _df_with_nulls() -> pl.DataFrame:
 
 
 def test_drop_rows_policy_reports_and_warns():
-    ctx = _ctx(_df_with_nulls())
+    ctx = _ctx(_df_with_nulls(), null_policy=NullPolicy("drop_rows"))
     with pytest.warns(UserWarning, match="dropped 10/40 rows"):
         prep = prepare_xy(ctx)
     rep = prep.report
@@ -143,7 +143,7 @@ def test_drop_rows_policy_reports_and_warns():
 def test_drop_rows_survives_an_all_null_feature():
     # f_all_null is null on every row: applied row-wise, drop_rows would
     # discard all 40 events. It must drop the column instead, and say so.
-    ctx = _ctx(_df_with_nulls())
+    ctx = _ctx(_df_with_nulls(), null_policy=NullPolicy("drop_rows"))
     with pytest.warns(UserWarning, match="null for every row: f_all_null"):
         prep = prepare_xy(ctx)
     assert "f_all_null" not in prep.feature_cols

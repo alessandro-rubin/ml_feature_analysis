@@ -37,6 +37,7 @@ class ImportanceStability:
     name: str = "importance_stability"
     requires: tuple[str, ...] = ()
     needs_rows: str = "independent"
+    nulls: str = "keep"
     n_bootstrap: int = 50
     top_k: int = 10
     ci: float = 0.95
@@ -95,7 +96,7 @@ class ImportanceStability:
         return pd.DataFrame(rho, index=method_cols, columns=method_cols)
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx)
+        prep = prepare_xy(ctx, nulls=self.nulls)
         warn_if_events_repeat(ctx, "The intervals of ImportanceStability")
         X = prep.X.values
         y = prep.y
@@ -139,4 +140,5 @@ class ImportanceStability:
             "bootstrap_table": table,
             "method_agreement": agreement,
             "n_bootstrap_valid": n_valid,
+            **prep.report.as_result(),
         }

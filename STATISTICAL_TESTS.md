@@ -10,6 +10,8 @@ several independent angles.
 ## Contents
 - [When to reach for what](#when-to-reach-for-what)
 - [One row per event](#one-row-per-event)
+- [Missing values](#missing-values)
+- [Separability](#separability)
 - [Deviations](#deviations)
 - [Multiple-testing correction](#multiple-testing-correction)
 - [Effect sizes and distribution distances](#effect-sizes-and-distribution-distances)
@@ -42,6 +44,73 @@ after BH-FDR. These analyses therefore warn on such a table; give them one row p
 `SeparabilityTest` and `holdout_test` shuffle one label per event and can be used on
 windows.
 
+## Missing values
+
+Machines of one fleet often have different sensors. Dropping every row with a gap can then
+leave nothing: on 202 events from 31 oil wells, not one had all 23 sensors. So each analysis
+does what suits it, and says so in its result (`missing_values`, `n_rows_used`,
+`features_left_out`, `assets_left_out`):
+
+| What the analysis does | Analyses | Gaps |
+|---|---|---|
+| fits forests or boosting | `separability`, `cv_classifier`, `classifier`, `importance`, `importance_stability`, `pu_learning` | kept: the model sends them down a branch of their own |
+| looks at one feature, or pair, at a time | `pairwise`, `distributions`, `correlation_structure`, `mi_network`, and the tests within `importance` | each feature on the rows that have it |
+| measures distances between rows | `anomaly`, `clustering`, `cluster_validation`, `label_spreading` | incomplete rows dropped while they are at most 20%; otherwise first the features with the most gaps, for the largest complete table |
+| follows channels over time | `deviations`, `changepoint`, `lagged_relations` | skipped, channel by channel |
+
+`NullPolicy` overrides this, for a whole run or for one analysis:
+
+```python
+run = Run(table, target_col="class", null_policy="drop_rows")
+run.run("clustering", null_policy="impute_median")
+```
+
+Two things to keep in mind:
+
+- **A gap can give the class away**, when one class was recorded without a sensor.
+  `separability` tests that (see below).
+- **With very different sensors, no complete table covers the fleet.** On the wells, 9 of 23
+  sensors leave 10 wells and 3 sensors leave 20. The result names the wells that are lost; to
+  keep them, choose channels that they have.
+
+## Separability
+
+For *"are the classes distinguishable at all, on machines the model has not seen?"*
+
+The score is the balanced accuracy of a random forest, cross-validated with whole machines
+left out, and averaged over 10 ways of splitting them: one split alone can be 5 points off.
+The p-value compares it with shuffled labels, and how they are shuffled matters. Events of
+one machine are alike and often share a class. So the labels move as a set: every machine
+gets those of another one. Share of simulated datasets of pure noise called separable (aim:
+5%), 200 per row, with a simple classifier:
+
+| Fleet | class and machine | events shuffled one by one | labels moved between machines |
+|---|---|---|---|
+| 20 machines | unrelated | 3% | 1% |
+| 20 machines | partly tied | 21% | 2% |
+| 20 machines | one class each | 29% | 4% |
+
+With one class per machine, the number of machines is the number of observations, not the
+number of events. A clear effect is then found less often, as it should be.
+
+The verdict is one of three, and `why` gives the reason:
+
+- **separable** — beyond chance, and no shortcut does as well.
+- **not separable** — shuffled labels do as well.
+- **undecided** — there are too few machines for any p-value below 0.05 (up to about six
+  with one class each), or a *shortcut* explains the difference.
+
+Shortcuts are facts that are not in the signals, put through the same test: the length of
+the events, and which values are missing. A shortcut counts when it gets at least 90% of the
+way from guessing to the score of the features. The start time is reported too, but does not
+decide, since a fault that comes late in a machine's life is no flaw of the data. On the
+wells, ten kinds of event were told apart with 31% accuracy, against 10% for guessing; the
+length of the events alone gives 34%.
+
+No shortcut test finds everything. When each class comes from other machines, also test
+windows from *before* the event. If those are separable too, the model recognises the
+machines.
+
 ## Deviations
 
 For *"which machine changed, when and in what?"* without labels.
@@ -65,6 +134,15 @@ one finding (aim: 5%):
 Memory is the correlation of a window with the one before. A change of 6 standard
 deviations lasting 3 windows is found in 73 to 93% of cases, one of 4 in 10 to 27%. One
 that lasts for most of the recording becomes the usual state.
+
+**One usual state is taken for granted.** A machine has none when the features still follow
+load or season, or when it is recorded now and then under other conditions each time. Many
+windows are then unusual on most machines, with or without a fault. If the typical machine is
+unusual in more than 10% of its windows, the result has `reliable=False` and `note` says why.
+That tells apart the cases measured so far: 12% for plain weekly means of wind turbines,
+which find no planted change, and 13% for oil wells recorded for hours at a time, where
+findings were as frequent in normal periods as in faults; 4 to 8% for wind turbines with
+load and weather taken out, where planted changes are found.
 
 `changepoint` (CUSUM) assumes independent samples. On series with memory 0.5 or more and
 no change it raised an alarm in 200 of 200 cases.

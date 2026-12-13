@@ -108,7 +108,8 @@ def _fixed(data: Dataset, registry: FeatureRegistry) -> Submission:
     recipe = _recipe(registry)
     ctx = context(data.visible_root, data.visible_labels, recipe)
     test = SeparabilityTest(n_permutations=99, rf_params=dict(n_estimators=100, n_jobs=1))
-    return Submission(test.run(ctx)["summary"].iloc[0]["verdict"], recipe)
+    verdict = test.run(ctx)["verdict"]
+    return Submission(verdict if verdict in VERDICTS else VERDICTS[1], recipe)
 
 
 def raw(data: Dataset) -> Submission:

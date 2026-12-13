@@ -23,7 +23,13 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_selection import mutual_info_regression
 
-from tessa.analysis.base import AnalysisContext, prepare_xy, rows_over_time
+from tessa.analysis.base import (
+    MIN_SHARED_ROWS,
+    AnalysisContext,
+    gaps_over_time,
+    prepare_xy,
+    rows_over_time,
+)
 
 
 def lagged_correlations(x: np.ndarray, y: np.ndarray, max_lag: int) -> pd.DataFrame:
@@ -166,6 +172,7 @@ class LaggedRelations:
         return {
             "table": table,
             "max_lag": self.max_lag,
+            **gaps_over_time(df, channels),
             "note": "exploratory: lagged association, not causation",
         }
 
@@ -178,9 +185,26 @@ class MutualInfoNetwork:
     max_features: int = 30  # MI is O(p^2); cap by variance
     edge_threshold: float = 0.2  # bits; edges below are dropped
     mi_neighbors: int = 3
+    nulls: str = "by_feature"
+
+    def _with_gaps(self, Xv: np.ndarray, seed: int) -> np.ndarray:
+        """Like one call per target, but every pair on the rows that have both."""
+        p = Xv.shape[1]
+        mi = np.full((p, p), np.nan)
+        known = np.isfinite(Xv)
+        for i, j in combinations(range(p), 2):
+            rows = known[:, i] & known[:, j]
+            if rows.sum() < min(MIN_SHARED_ROWS, len(Xv)):
+                continue
+            for a, b in ((i, j), (j, i)):
+                mi[a, b] = mutual_info_regression(
+                    Xv[rows][:, [a]], Xv[rows, b], n_neighbors=self.mi_neighbors, random_state=seed
+                )[0]
+        np.fill_diagonal(mi, 0.0)
+        return mi
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx, ignore_target=True)
+        prep = prepare_xy(ctx, ignore_target=True, nulls=self.nulls)
         X = prep.X
         if X.shape[1] > self.max_features:
             keep = X.var().sort_values(ascending=False).head(self.max_features).index.tolist()
@@ -189,8 +213,9 @@ class MutualInfoNetwork:
         Xv = X.to_numpy(dtype=float)
 
         p = len(cols)
-        mi = np.zeros((p, p))
-        for j in range(p):
+        gaps = np.isnan(Xv).any()
+        mi = self._with_gaps(Xv, ctx.cfg.random_state) if gaps else np.zeros((p, p))
+        for j in range(0 if gaps else p):
             others = [i for i in range(p) if i != j]
             vals = mutual_info_regression(
                 Xv[:, others],
@@ -220,5 +245,7 @@ class MutualInfoNetwork:
             "matrix": matrix,
             "edges": edges,
             "n_features_used": p,
+            "n_pairs_unknown": int(np.isnan(mi).sum()) // 2,
             "note": "exploratory: dependence structure, not causation",
+            **prep.report.as_result(),
         }

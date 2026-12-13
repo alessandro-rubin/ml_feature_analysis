@@ -74,7 +74,7 @@ class Run:
         target_col: str | None = None,
         cfg: Config | None = None,
         label_filter=None,
-        null_policy: NullPolicy | None = None,
+        null_policy: NullPolicy | str | None = None,
         label_cols: Iterable[str] = (),
     ):
         """Bind a table and the question to ask of it.
@@ -83,25 +83,37 @@ class Run:
         features, whatever their dtype; pass the ``label_cols`` of the
         :class:`~tessa.dataset.EventFrames` the table was materialised from.
         The target, ``event_id`` and the asset column are always excluded.
+        ``null_policy`` is what to do about missing values: a
+        :class:`~tessa.analysis.NullPolicy` or just its ``kind``. By default, what suits
+        each analysis; every result says what was done under ``missing_values``.
         """
         self.ctx = AnalysisContext(
             df=df,
             cfg=cfg or Config(),
             target_col=target_col,
             label_filter=label_filter,
-            null_policy=null_policy or NullPolicy(),
+            null_policy=NullPolicy.of(null_policy),
             label_cols=tuple(label_cols),
         )
 
     # ── generic execution ───────────────────────────────────────────────────
 
     def run(self, name: str, **kwargs: Any) -> AnalysisResult:
-        """Run one analysis by name; cached unless kwargs force a re-run."""
+        """Run one analysis by name; cached unless kwargs force a re-run.
+
+        ``null_policy`` applies to this analysis only; all else are its own parameters.
+        """
         if name not in _ANALYSES:
             raise KeyError(f"Unknown analysis {name!r}; one of {sorted(_ANALYSES)}")
         if kwargs or name not in self.ctx.results:
+            own = self.ctx.null_policy
+            policy = NullPolicy.of(kwargs.pop("null_policy", None) or own)
             analysis = _ANALYSES[name](**kwargs)
-            run_analyses([analysis], self.ctx)
+            self.ctx.null_policy = policy
+            try:
+                run_analyses([analysis], self.ctx)
+            finally:
+                self.ctx.null_policy = own
         if name not in self.ctx.results:
             raise RuntimeError(f"Analysis {name!r} was skipped: {self.ctx.skipped[name]}.")
         return AnalysisResult.from_raw(name, self.ctx.results[name])

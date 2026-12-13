@@ -76,6 +76,7 @@ def _safe(fn, *args, **kwargs) -> float:
 class CrossValidatedClassifier:
     name: str = "cv_classifier"
     requires: tuple[str, ...] = ()
+    nulls: str = "keep"
     n_splits: int = 5
     group_by_asset: bool = True
     rf_params: dict = field(
@@ -121,7 +122,7 @@ class CrossValidatedClassifier:
         return metrics
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx)
+        prep = prepare_xy(ctx, nulls=self.nulls)
         X = prep.X.values
         y = prep.y
         n_classes = len(prep.class_names)
@@ -177,10 +178,5 @@ class CrossValidatedClassifier:
             "cv_reason": plan.reason,
             "cv_n_splits": plan.n_splits,
             "cv_n_assets": plan.n_groups,
-            "n_rows_used": int(len(X)),
-            "n_rows_dropped": (
-                int(prep.report.n_rows_in - prep.report.n_rows_out)
-                if prep.report is not None
-                else 0
-            ),
+            **prep.report.as_result(),
         }

@@ -31,6 +31,7 @@ except ImportError:
 class ClassifierEvaluation:
     name: str = "classifier"
     requires: tuple[str, ...] = ()
+    nulls: str = "keep"
     test_size: float = 0.2
     run_rf: bool = True
     run_lgb: bool = True
@@ -73,7 +74,7 @@ class ClassifierEvaluation:
         return m
 
     def run(self, ctx: AnalysisContext) -> dict[str, Any]:
-        prep = prepare_xy(ctx)
+        prep = prepare_xy(ctx, nulls=self.nulls)
         if len(prep.X) < 4:
             raise ValueError(f"Not enough samples for classifier eval: {len(prep.X)}")
 
@@ -136,4 +137,5 @@ class ClassifierEvaluation:
             "confusion_long": confusion_long,
             "y_test": y_te,
             "class_names": prep.class_names,
+            **prep.report.as_result(),
         }

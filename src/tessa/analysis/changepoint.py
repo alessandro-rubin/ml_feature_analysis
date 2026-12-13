@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats as sstats
 
-from tessa.analysis.base import AnalysisContext, rows_over_time
+from tessa.analysis.base import AnalysisContext, gaps_over_time, rows_over_time
 
 # A series with fewer values than this says nothing about a change.
 MIN_VALUES = 10
@@ -150,6 +150,7 @@ class ChangepointDetection:
             # No changepoint in a series that was too short to examine is no finding.
             "n_series": len(groups) * len(channels),
             "n_series_too_short": too_short,
+            **gaps_over_time(df, channels),
             "params": {
                 "drift": self.drift,
                 "threshold": self.threshold,
