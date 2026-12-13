@@ -98,7 +98,7 @@ src/tessa/
   features/          # FeatureSpec / AggSpec registries + materializers
   analysis/          # supervised (importance, classifier, pairwise,
                      # distributions, stratified), separability,
-                     # unsupervised (anomaly, clustering, changepoint,
+                     # unsupervised (deviations, anomaly, clustering, changepoint,
                      # correlation), semi-supervised (label spreading, PU),
                      # relations (lagged, MI network), plus DAG runner
   io/                # writers for figures, tables, parquet outputs
@@ -238,14 +238,50 @@ run.report("outputs/report.html")  # self-contained static HTML
 
 Leave `target_col=None` for fully unsupervised data: label-requiring
 analyses are skipped (with a warning) while anomaly, clustering,
-changepoint, correlation, and relations still run. Tables are cut out of the
-recordings by a label table, so data without labels still needs one that names
-time windows: asset, start, end, and an empty class column.
+changepoint, correlation, and relations still run.
 
-Changepoint and lagged relations follow channels over time: give them a table of
-windows (`WindowSpec.tumbling("1h")`), not one row per event. The per-feature
-p-values (distributions, pairwise) are the other way round: they count rows, so
-they need one row per event, and warn otherwise.
+Every analysis says what its rows have to be, and tables know what theirs are
+(`AnalysisContext.rows`). Changepoint, deviations and lagged relations follow channels
+over time: they take windows (`WindowSpec.tumbling("1h")`) or events cut at regular
+times, and are skipped on other events. The per-feature p-values (distributions,
+pairwise) count rows, so they need one row per event, and warn otherwise.
+
+### Without labels: which machine changed, when, and in what?
+
+```python
+import polars as pl
+from tessa import Config, Dataset, Run
+from tessa.features import FeatureRegistry, make_residual, to_period
+
+cfg = Config(data_root="data/")
+ds = Dataset(cfg)
+events = ds.events(ds.windows("1w"))         # every recording cut into calendar weeks
+
+features = FeatureRegistry()                 # what load and weather do not explain
+fit = make_residual(events, cfg, "bearing_temp", ["power", "ambient_temp"],
+                    where=pl.col("power") > 50, registry=features)
+fit.explained                                # checked on weeks left out of the fit
+
+table = to_period(events, cfg, aggregators=["mean"], feature_registry=features)
+Run(table, cfg=cfg).deviations(features=["bearing_temp__residual__mean"]).frames["findings"]
+```
+
+`deviations` compares every week with the same machine's usual value and with the other
+machines in the same week, which takes out season and weather, and reports what is
+beyond chance. On data in which nothing happens it finds something in 0 to 13% of cases
+(5% is the aim), also when signals are smooth, where `changepoint` always raises an
+alarm. With 2 degrees added to a gearbox bearing of a real wind turbine for three weeks,
+it found 19 of 20 changes after `make_residual`, and 1 of 20 in the plain weekly means.
+
+Mind its limits:
+
+- It finds changes, not faults: a replaced part looks the same.
+- It did not announce the real faults of that wind farm. 3 of the 12 in the logbook have
+  an unusual week nearby, which is what chance gives.
+- It needs at least three machines of a kind, and a change that lasts for most of the
+  recording counts as usual.
+
+### Saved runs
 
 Browse a saved run with the dashboard:
 
@@ -329,7 +365,7 @@ v0.4. The toolkit covers the full mission scope:
   stability, stratified runs.
 - **Separability** — permutation-tested "are the classes distinguishable
   at all?" with effect sizes and a plain-language verdict.
-- **Unsupervised** — anomaly ensemble (IsolationForest + LOF + robust
+- **Unsupervised** — deviations from a machine's own past and from its peers, anomaly ensemble (IsolationForest + LOF + robust
   Mahalanobis) with per-feature attribution, clustering + validation,
   changepoint (CUSUM), correlation structure.
 - **Semi-supervised** — label spreading, PU learning.

@@ -123,9 +123,8 @@ events.labels                        # may contain nulls -> semi-supervised
 *Not shipped:* there is no `EventTable` class. Labels enter through the
 `LabelSource` protocol (`labels/`, `ExcelLabelSource`) and become per-event
 frames via `Dataset.events(label_table)`. Nullable labels flow through, down to a
-class column that is empty throughout, but the table itself is required: nothing cuts
-unlabelled recordings into windows. `healthy_baseline()` and the leakage guard were
-not built.
+class column that is empty throughout. `regular_windows()` writes such a table for
+recordings nobody labelled. `healthy_baseline()` and the leakage guard were not built.
 
 ### 3.3 `WindowSpec`
 
@@ -174,8 +173,10 @@ to/from config so a run is reproducible from its manifest.
 through `sources` / `feature_names` / `aggregators` lists passed to
 `materialize` / `to_period`. Of the families above only the plain aggregates (mean,
 std, min, max, median, p05, p95, range, IQR) and five per-sample features (rolling
-mean and std, difference, z-score, constant run) are built in; trend, spectral and
-cross-channel features are not.
+mean and std, difference, z-score, constant run) are built in; trend and spectral
+features are not. `make_residual` is the one fitted feature: a channel minus what its
+operating conditions explain. It stays an ordinary expression, whose coefficients are
+looked up by asset.
 
 ### 4.2 Materializer — *one* query, *one* collect
 
@@ -235,6 +236,7 @@ class Analysis(Protocol):
     name: str
     requires: tuple[str, ...]          # DAG deps, e.g. ("prepared_xy",)
     needs_labels: Literal["full", "partial", "none"]
+    needs_rows: Literal["any", "independent", "over_time"]
 
     def run(self, ctx: Context) -> Result: ...
 ```
@@ -245,7 +247,9 @@ class Analysis(Protocol):
   caches by node name.
 - `needs_labels` lets the runner auto-select what is runnable for the current
   data: a fully-unlabeled dataset silently skips supervised nodes with a
-  clear message instead of erroring.
+  clear message instead of erroring. `needs_rows` does the same for what a row is:
+  windows of one event are no independent observations, and scattered events have no
+  order in time. `AnalysisContext.rows` answers that in one place for all analyses.
 - Pre-built pipelines: `pipeline.supervised_screen()`,
   `pipeline.anomaly_discovery()`, `pipeline.separability_check()` — but every
   analysis is also directly callable in a notebook.
@@ -297,7 +301,8 @@ analyses were **not** built.
   (e.g. ruptures/PELT or rolling-stat CUSUM) — surfaces "when did this asset
   start behaving differently".
 
-*Shipped*, with gaps: clusters have silhouette and Hopkins but no stability under
+*Shipped*, and `deviations` with it: a machine against its own past and its peers, with a
+threshold that allows for chance. Gaps: clusters have silhouette and Hopkins but no stability under
 resampling, and no test against "no groups at all". `changepoint` is a CUSUM whose
 threshold assumes independent samples, so smooth channels raise false alarms.
 

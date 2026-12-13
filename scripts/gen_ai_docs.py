@@ -36,6 +36,7 @@ _REQUIRES = {
     "preview_feature": "events",
     "try_features": "table",
     "create_feature": "events",
+    "create_residuals": "events",
     "create_aggregator": "session",
     "drop_feature": "session",
     "materialize": "events",

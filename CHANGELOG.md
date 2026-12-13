@@ -3,6 +3,19 @@
 ## Unreleased
 
 ### Added
+- **Exploring data without labels.**
+  - `Dataset.windows("1w")` cuts every recording into windows; the agent does the same
+    with `build_events(every="1w")`.
+  - `make_residual` takes out of a channel what load, speed or weather explain, fitted per
+    asset and without looking at labels. The agent's tool is `create_residuals`.
+  - `deviations` finds which asset changed, when and in what, beyond chance, by comparing
+    it with its own usual values and with the other assets at the same time.
+  - `tessa-agent` without `--labels` follows its own playbook, and `--prepare` works.
+  - `tessa-eval hidden` hides a change in real wind-turbine data and asks for the turbine,
+    the weeks and the channel.
+- Tables know what their rows are (`AnalysisContext.rows`) and analyses say what they need
+  (`needs_rows`). Those that follow channels over time are skipped on scattered events,
+  and a skipped analysis says why.
 - **You can tell the agent what you know about the data.** `tessa-agent --context
   FILE` reads a TOML file with a description, units, what channels and classes mean
   (or an existing channel list as CSV), and channels that must not be used. Those are
@@ -58,6 +71,7 @@
     silently replaced.
 
 ### Changed
+- Tables carry `event_start`, the start of each event, next to `event_id` and `asset_id`.
 - Model runs of `tessa-eval` made before this version no longer count, since the
   prompt and the tools changed.
 - The fixed prompt is about 8k tokens, measured with the tokenizers of three open

@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 from tessa.ai import tracing
 from tessa.ai.background import BACKGROUND_ENV
+from tessa.ai.evals import hidden
 from tessa.ai.evals.claims import MIN_REPORT, false_explanations
 from tessa.ai.evals.contenders import BASELINES, Submission, agent, context
 from tessa.ai.evals.tasks import SUITE, TASKS, Dataset, generate
@@ -366,6 +367,32 @@ def report(rows: list[dict[str, Any]], judged: dict[tuple, dict[str, Any]] | Non
     )
 
 
+def _hidden(args: argparse.Namespace) -> int:
+    os.environ.pop(BACKGROUND_ENV, None)
+    try:
+        if args.contenders:
+            from tessa.examples import fetch_wind_farm_a
+
+            if args.trace:
+                tracing.enable()
+            hidden.run(
+                args.contenders,
+                args.tasks,
+                args.seeds,
+                fetch_wind_farm_a(args.data).data_root,
+                args.out,
+                _backend,
+                max_turns=args.max_turns,
+                first_seed=args.first_seed,
+            )
+    except (RuntimeError, ConnectionError) as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
+    rows = hidden.load(args.out)
+    print("\n" + hidden.report(rows) if rows else f"No results in {args.out} yet.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="tessa-eval", description=__doc__.split("\n\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -404,9 +431,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     judging.add_argument("judge", help="The model to ask, as provider[:model]")
     reporting = commands.add_parser("report", help="Print the results so far as markdown")
+    hiding = commands.add_parser(
+        "hidden", help="Find a change hidden in real turbine data, without labels"
+    )
+    hiding.add_argument(
+        "contenders",
+        nargs="*",
+        help=f"Any of {', '.join(hidden.BASELINES)}, or a model as provider[:model]. "
+        "None: print the results so far",
+    )
+    hiding.add_argument(
+        "--tasks", nargs="+", choices=list(hidden.TASKS), default=list(hidden.TASKS)
+    )
+    hiding.add_argument("--seeds", type=int, default=3, help="Datasets per task, one per size")
+    hiding.add_argument("--first-seed", type=int, default=0)
+    hiding.add_argument("--max-turns", type=int, default=12)
+    hiding.add_argument(
+        "--data",
+        type=Path,
+        default=Path("outputs/evals/wind_farm_a"),
+        help="Folder with the turbine data; about 160 MB are downloaded there if it is missing",
+    )
+    hiding.add_argument("--trace", action="store_true", help="Send runs to Langfuse")
     for command in (running, judging, reporting):
         command.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    hiding.add_argument("--out", type=Path, default=DEFAULT_OUT.with_name("hidden.jsonl"))
     args = parser.parse_args(argv)
+
+    if args.command == "hidden":
+        return _hidden(args)
 
     if args.command == "run":
         # The user's own context file is about other data.

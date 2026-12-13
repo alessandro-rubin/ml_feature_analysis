@@ -94,7 +94,7 @@ sees your channel names, class balance and analysis results, and with a local
 server none of that is sent to a provider.
 
 The price is reliability and speed. A run is 20-40 turns, each a tool call that
-must be valid JSON against a 26-tool schema, and that is harder for an 8-30B
+must be valid JSON against a 27-tool schema, and that is harder for an 8-30B
 model than for a frontier one. Expect more malformed calls, shallower feature
 ideas and slower turns, and use the largest model your memory allows.
 
@@ -317,6 +317,7 @@ rather than a traceback.
 | `preview_feature` | events | `session_id`, `expression` | Compile an expression and try it on one event, WITHOUT registering it. |
 | `try_features` | table | `session_id`, `features` | Test ideas in one call: create the features, build a table with them, score it. |
 | `create_feature` | events | `session_id`, `name`, `expression`, `rationale` | Register a new per-sample feature from a Polars expression. |
+| `create_residuals` | events | `session_id`, `channels`, `drivers`, `rationale` | Keep of each channel what load, speed or weather do not explain. |
 | `create_aggregator` | session | `session_id`, `name`, `expression`, `rationale` | Register a new aggregator, which collapses a column to one value per event. |
 | `drop_feature` | session | `session_id`, `name` | Remove a feature or aggregator that did not earn its place. |
 | `materialize` | events | `session_id` | Build the analysis table: one row per event (or per window). |
@@ -417,19 +418,34 @@ channels tell the classes apart, not that nothing does.
 
 ## Data without classes
 
-The agent is built to explain known classes, and its playbook is about that. Without
-them it can still look around, given a label table that only names time windows (asset,
-start, end) with the class column left empty:
+Leave `--labels` out and the agent gets another playbook: not "what separates the
+classes" but "which asset changed, when, and in what".
+
+```bash
+uv run tessa-agent --data-root data --context context.toml \
+  --goal "Did anything change on one of the pumps this year?" --prepare
+```
+
+1. `build_events(every="1w")` cuts the recordings into windows, the same for all assets.
+   `describe_data` suggests a length.
+2. `create_residuals` takes out of the channels what load, speed or weather explain.
+   Which channels are such conditions, and which would be moved by the fault itself, is
+   the judgement that the agent is there for.
+3. `run_analysis("deviations")` compares each window with the asset's usual value and
+   with the other assets at the same time, and reports what is beyond chance.
+
+It reports changes, not faults, and the playbook insists on the difference. What works
+without classes, also for a label table whose class column is empty:
 
 | Works | Needs classes |
 |---|---|
 | the signal tools, except `search_features` | `search_features` |
-| `create_feature`, `materialize` | `try_features`, `score_features` |
-| `run_analysis` with `anomaly`, `clustering`, `cluster_validation`, `correlation_structure`, `mi_network`, and on windows `changepoint`, `lagged_relations` | `characterize_classes` and the other analyses |
+| `create_feature`, `create_residuals`, `materialize` | `try_features`, `score_features` |
+| `run_analysis` with `deviations`, `anomaly`, `clustering`, `cluster_validation`, `correlation_structure`, `mi_network`, and on windows `changepoint`, `lagged_relations` | `characterize_classes` and the other analyses |
 
-Mind what is missing: nothing here scores a finding the way `separability` scores classes.
-`clustering` returns at least two groups for pure noise, and `changepoint` reports
-changes in any smooth channel. Take the results as places to look.
+Only `deviations` allows for chance. `clustering` returns at least two groups for pure
+noise, `changepoint` reports changes in any smooth channel, and `anomaly` always ranks
+something first: take those as places to look.
 
 ---
 
@@ -623,7 +639,7 @@ differs between servers is checked before the run, by `local.py`.
 | `expressions.py` | The AST-allowlist expression compiler |
 | `render.py` | JSON/truncation boundary (NaN → `null`, arrays summarized) |
 | `catalog.py` | Analysis catalogue by dataclass introspection + param coercion |
-| `tools.py` | The 26 tool functions |
+| `tools.py` | The 27 tool functions |
 | `background.py` | The context file: what the user knows about the data |
 | `explore.py` | What the signal tools compute |
 | `schemas.py` | Schema derivation + per-provider adapters |
@@ -635,7 +651,7 @@ differs between servers is checked before the run, by `local.py`.
 | `backend_anthropic.py` | Claude (`claude-opus-5`) |
 | `cli.py` | `tessa-agent`, including `--offline` |
 | `tracing.py` | Optional Langfuse tracing (`--trace`) |
-| `evals/` | `tessa-eval`: tasks with known answers, contenders, scoring |
+| `evals/` | `tessa-eval`: tasks with known answers, contenders, scoring; changes hidden in real data |
 | `mcp_server.py` | `tessa-mcp` |
 | `demo_data.py` | Synthetic data where aggregates are provably blind |
 
@@ -769,6 +785,30 @@ run takes up to `--max-turns` + 1 requests (10 by default, 16 with `--own-setup`
 Each model run records a fingerprint of the system prompt and the tool
 descriptions; after changing those, earlier runs stay in the file but no longer
 count. A change in what a tool *does* is not detected: use another `--out` then.
+
+**Without labels.** `tessa-eval hidden` asks another question: one change is hidden in two
+years of real data from five wind turbines (CARE to Compare), and a contender has to name
+the turbine, the weeks and the channel.
+
+```bash
+uv run tessa-eval hidden anomaly means blind oracle        # no AI
+uv run --env-file .env tessa-eval hidden openrouter:nvidia/nemotron-3-ultra-550b-a55b
+```
+
+| Contender | Hot gearbox | Drifting sensor | |
+|---|---|---|---|
+| `anomaly` | 0 of 18 | 0 of 18 | the anomaly ensemble on weekly means |
+| `means` | 0 of 18 | 0 of 18 | `deviations` on weekly means |
+| `blind` | 15 of 18 | 9 of 18 | `deviations` after explaining each channel by the two that predict it best |
+| `oracle` | 18 of 18 | 16 of 18 | the same, explained by load and outside air, as an engineer would |
+
+Half of these 36 datasets were drawn after the method was settled; they gave 13 for `blind`
+and 16 for `oracle`, against 11 and 18 for the others.
+
+A fault warms what is near it, so the best predictor explains it away: the oil of the same
+gearbox, for a bearing. **A model earns its cost here by choosing better than `blind`.**
+The data has real changes of its own, so up to five findings may be named, and the others
+are not held against anybody. Mind that the method and the tasks have the same author.
 
 **Tuning and testing.** Once you have changed a prompt or a tool because of what some
 runs showed, test the change on others: `--first-seed 5 --seeds 5` takes datasets 5 to
