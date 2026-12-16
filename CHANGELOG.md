@@ -109,6 +109,9 @@ stricter: some earlier "separable" verdicts become "not separable" or "undecided
     silently replaced.
 
 ### Changed
+- **The `ai` extra needs `mcp` 1.22 or later** (was 1.2). Earlier releases import a
+  private name that pydantic 2.14 removed, and do not rule that pydantic out, so a fresh
+  install could pair them and fail when the server starts.
 - Tables carry `event_start` and `event_end` next to `event_id` and `asset_id`.
 - `separability` averages the accuracy over 10 ways of splitting the assets into folds
   (`n_repeats`) and reports the lowest and highest. One split could be 5 points off.
