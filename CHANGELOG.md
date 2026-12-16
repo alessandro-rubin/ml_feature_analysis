@@ -49,8 +49,19 @@ stricter: some earlier "separable" verdicts become "not separable" or "undecided
 - `tessa-eval` checks what the reports say: numbers that occur in nothing the model was
   shown and, with `tessa-eval judge MODEL`, explanations of channels that are noise.
 - `tessa-eval run --first-seed N`, to test on other datasets than those used for tuning.
+- **`tessa-mcp` gives MCP clients the playbook.** It reached `tessa-agent` only, so a model
+  driving the tools from Claude Desktop or Claude Code never saw the honesty requirements.
+  The server's instructions now carry those and the operating rules, in under 4,096
+  characters; the full playbooks are the resources `tessa://playbook/labelled` and
+  `tessa://playbook/unlabelled`; and the prompt `explore` starts an exploration as
+  `tessa-agent --goal` does. The system prompt of `tessa-agent` is unchanged.
 
 ### Fixed
+- **`tessa-mcp` lists the tools as `tessa-agent` sends them.** It took the raw docstrings
+  as descriptions and built argument schemas of its own, which left each argument's
+  description inside that text, so `tessa-eval` measured another tool surface than MCP
+  clients get. The
+  descriptions and argument schemas now come from `tessa.ai.schemas` for both.
 - **`separability` no longer calls noise separable when class and asset go together.** With
   one class per asset it did in 29% of simulated datasets, as events of one asset are alike.
   Labels now move between assets as a set, and it is 4%. `holdout_test` does the same.

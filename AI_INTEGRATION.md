@@ -84,6 +84,23 @@ tools.run_analysis(sid, "separability")
 {"mcpServers": {"tessa": {"command": "tessa-mcp"}}}
 ```
 
+An MCP client runs its own loop, so it does not get the system prompt of `tessa-agent`.
+The playbook reaches its model in three ways instead:
+
+- **The server's instructions**, which clients may add to the model's context: the
+  honesty requirements, what a finding without labels is and is not, and the operating
+  rules. They are kept under 4,096 characters, as Claude Code cuts longer ones.
+- **Two resources** with the full playbook, `tessa://playbook/labelled` and
+  `tessa://playbook/unlabelled`. The instructions tell the model to read one before it
+  starts.
+- **The prompt `explore`** (`/mcp__tessa__explore` in Claude Code), with a goal, a data
+  root and an optional labels file. It starts an exploration as `tessa-agent --goal` does.
+
+These are the system prompt of `tessa-agent` with other operating rules: there is no turn
+limit to mention, and calls sent together may not run in the order given. The tools are
+listed with the same descriptions and argument schemas that `tessa-agent` and
+`tessa-eval` send.
+
 ---
 
 ## Running with a local model
@@ -644,7 +661,7 @@ differs between servers is checked before the run, by `local.py`.
 | `background.py` | The context file: what the user knows about the data |
 | `explore.py` | What the signal tools compute |
 | `schemas.py` | Schema derivation + per-provider adapters |
-| `prompts.py` | System prompt and exploration playbook |
+| `prompts.py` | System prompt and exploration playbook, and their form for MCP clients |
 | `prepare.py` | The fixed first steps, run before the model (`--prepare`) |
 | `loop.py` | Provider-neutral agent loop, including context-window compaction |
 | `backend_openai.py` | Groq / OpenRouter / OpenAI / Ollama / LM Studio / llama.cpp / vLLM |
@@ -653,7 +670,7 @@ differs between servers is checked before the run, by `local.py`.
 | `cli.py` | `tessa-agent`, including `--offline` |
 | `tracing.py` | Optional Langfuse tracing (`--trace`) |
 | `evals/` | `tessa-eval`: tasks with known answers, contenders, scoring; changes hidden in real data |
-| `mcp_server.py` | `tessa-mcp` |
+| `mcp_server.py` | `tessa-mcp`: the tools, the playbook as instructions, resources and a prompt |
 | `demo_data.py` | Synthetic data where aggregates are provably blind |
 
 ### Skipping the setup

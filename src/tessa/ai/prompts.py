@@ -17,7 +17,14 @@ from __future__ import annotations
 from tessa.ai.catalog import compact_catalogue
 from tessa.ai.expressions import allowlist_reference
 
-__all__ = ["system_prompt", "opening_message"]
+__all__ = [
+    "MCP_INSTRUCTIONS_LIMIT",
+    "PLAYBOOK_URIS",
+    "system_prompt",
+    "mcp_playbook",
+    "mcp_instructions",
+    "opening_message",
+]
 
 _ROLE = """\
 You are a time-series feature analyst working with TESSA, a toolkit for deciding \
@@ -209,11 +216,53 @@ which asset changed, when, in what and by how much, what
 """
 
 
-def system_prompt(labelled: bool = True) -> str:
-    """Assemble the full system prompt. Deterministic across runs.
+# An MCP client runs the loop, so there is no turn limit to state, and nothing makes it
+# run calls sent together in the order given: run_loop does, the MCP server does not.
+_OPERATING_MCP = """\
+# Operating rules
 
-    Without labels the question is another one, and so is the playbook.
-    """
+- Every tool returns either a result or {{"error": {{...}}}} with a hint. Read the hint and
+  correct yourself; do not repeat a failing call unchanged.
+- Pass the session_id returned by create_session to every other tool.
+- Send a call that needs the result of another, or what another built, only once that one
+  has returned: calls sent together may not run in the order given.
+- Keep tables narrow. Features multiply by aggregators, and materialize will
+  refuse a table that would explode. Narrow `sources` or `feature_names`.
+- Finish with a written report: {report}. It has to be in your reply, also after
+  write_report, which stores tables and figures but no explanation.\
+"""
+_REPORT_EITHER = """\
+what you found, the measured evidence, what is
+  your interpretation, and what to check next\
+"""
+
+# Claude Code cuts server instructions at this many characters, and other clients may as
+# well, so the instructions carry what must not be missed and point to the playbooks.
+MCP_INSTRUCTIONS_LIMIT = 4096
+PLAYBOOK_URIS = {True: "tessa://playbook/labelled", False: "tessa://playbook/unlabelled"}
+
+_MCP_ABOUT = """\
+TESSA analyses sensor data from several assets. With labelled events, it finds what \
+separates the classes, and you can invent features as Polars expressions where the stock \
+aggregates cannot see the difference. Without labels, it finds which asset changed, when, \
+and in what.
+
+Read the playbook before you start: the resource {labelled} for data with a labels file, \
+{unlabelled} for data without. It gives the order of the calls, how to read the evidence, \
+and which analyses and expression functions are available. Without it, start with \
+create_session and describe_data; an error names the call that is missing.\
+"""
+
+
+def _section(text: str, heading: str) -> str:
+    """The ``# heading`` section of a prompt text, up to the next heading."""
+    start = text.index(f"# {heading}\n")
+    end = text.find("\n# ", start + 1)
+    return text[start : len(text) if end == -1 else end].strip()
+
+
+def _assemble(labelled: bool, operating: str) -> str:
+    """Role, playbook, operating rules, analyses and the expression allowlist."""
     dsl = allowlist_reference()
     methods = ", ".join(dsl["expression_methods"])
     functions = ", ".join(dsl["pl_functions"])
@@ -221,10 +270,7 @@ def system_prompt(labelled: bool = True) -> str:
         [
             _ROLE if labelled else _ROLE_UNLABELLED,
             _PLAYBOOK if labelled else _PLAYBOOK_UNLABELLED,
-            _OPERATING.format(
-                chain=_CHAIN if labelled else _CHAIN_UNLABELLED,
-                report=_REPORT if labelled else _REPORT_UNLABELLED,
-            ),
+            operating,
             "# Available analyses\n\n" + compact_catalogue(),
             (
                 "# Expression allowlist\n\n"
@@ -233,6 +279,46 @@ def system_prompt(labelled: bool = True) -> str:
                 "Anything outside this list is rejected. list_capabilities returns "
                 "the same information at any time."
             ),
+        ]
+    )
+
+
+def system_prompt(labelled: bool = True) -> str:
+    """Assemble the full system prompt. Deterministic across runs.
+
+    Without labels the question is another one, and so is the playbook.
+    """
+    return _assemble(
+        labelled,
+        _OPERATING.format(
+            chain=_CHAIN if labelled else _CHAIN_UNLABELLED,
+            report=_REPORT if labelled else _REPORT_UNLABELLED,
+        ),
+    )
+
+
+def mcp_playbook(labelled: bool = True) -> str:
+    """The system prompt as an MCP client needs it: without the rules of ``run_loop``.
+
+    Served as a resource and by the ``explore`` prompt of ``tessa-mcp``.
+    """
+    return _assemble(
+        labelled, _OPERATING_MCP.format(report=_REPORT if labelled else _REPORT_UNLABELLED)
+    )
+
+
+def mcp_instructions() -> str:
+    """What ``tessa-mcp`` tells every client when it connects.
+
+    At most :data:`MCP_INSTRUCTIONS_LIMIT` characters: the rules a report keeps to, the
+    operating rules, and where the full playbooks are.
+    """
+    return "\n\n".join(
+        [
+            _MCP_ABOUT.format(labelled=PLAYBOOK_URIS[True], unlabelled=PLAYBOOK_URIS[False]),
+            _OPERATING_MCP.format(report=_REPORT_EITHER),
+            _section(_PLAYBOOK, "Honesty requirements"),
+            _section(_PLAYBOOK_UNLABELLED, "What a finding is, and is not"),
         ]
     )
 
